@@ -2,8 +2,8 @@
 // @id              dynamic-island-for-windows
 // @name            Dynamic Island for Windows
 // @description     A living, breathing pill overlay inspired by iPhone's Dynamic Island. Reacts to media, downloads, clipboard, battery, and more.
-// @version         1.5.1
-// @author          Himanshu
+// @version         1.5.1.3
+// @author          datpusheen
 // @homepage        https://island-site-phi.vercel.app/
 // @github          https://github.com/devcode90
 // @include         windhawk.exe
@@ -100,7 +100,7 @@ With **Illustrated clock** enabled under **Settings → Modules & Features**, ri
 - **Air Quality** is off by default. When enabled, weather refreshes send coordinates rounded to 0.1° to air-quality-api.open-meteo.com up to twice an hour. Disable Air Quality to stop these requests.
 - **Song recognition** uses an unofficial Shazam API on request. It sends an audio fingerprint, a timestamp, fixed coordinates (45° N, 2° E) and a fixed Europe/Paris time zone to amp.shazam.com, then fetches artwork only from subdomains of mzstatic.com or shazam.com. Disable Song recognition to turn it off. The request identifies the client as an Android app.
 - **Online game covers** are optional. Steam receives game titles inferred from transfers, including torrents, via store.steampowered.com. Artwork comes from shared.akamai.steamstatic.com. Leave online cover searches off to avoid these requests.
-- **Lyrics** sends track title, artist, album and duration to lrclib.net when displaying lyrics. Disable lyrics views to stop lookups.
+- **Lyrics** sends track title, artist, album and duration only to enabled providers when displaying lyrics: Spicy Lyrics (`api.spicylyrics.org`, off by default and only with your own approved API key), lrc.red / BiniLyrics (`lrc.red`; the BiniLyrics endpoint now redirects to the same lrc.red backend, so it is one provider, not two duplicate requests), and LRCLIB (`lrclib.net`). Provider order is Spicy, then lrc.red / BiniLyrics, then LRCLIB; the search stops early only on real per-word or per-syllable timing. Disable lyrics views or a provider to stop its lookups.
 - **Quick Lookup** sends submitted text to en.wiktionary.org, en.wikipedia.org or api.dictionaryapi.dev. Leave Quick Lookup off to disable it.
 
 ## Local data and compatibility
@@ -111,12 +111,12 @@ Per-app rates need Windows 11 24H2 or later and a 64-bit Windhawk host such as W
 
 ## 💾 Lyrics Cache
 
-**Why it matters:** instant lyrics, less load on the free LRCLIB server, tiny disk footprint, and you can wipe it anytime.
+**Why it matters:** instant lyrics, less load on provider servers, tiny disk footprint, and you can wipe it anytime.
 
-- **Source:** lyrics come from [LRCLIB](https://lrclib.net), a free open-source lyrics database.
-- **Where:** inside the mod's storage folder (`lyrics` subfolder), one small file per song.
-- **What's inside:** when fetching lyrics, the title, artist, album, and duration of the track being shown are sent to LRCLIB to look up matching lyrics. The retrieved lyrics and track metadata are then saved locally in the cache on your PC.
-- **Size & expiry:** capped at 25 MB by default (10 / 25 / 100 MB or Off in settings); the least recently used files are deleted first. Only songs that have lyrics are cached (refreshed after 90 days). Songs without lyrics, and failed requests, are never saved, so they are simply looked up again each time they play.
+- **Sources:** [Spicy Lyrics](https://spicylyrics.org) (optional, bring your own approved key), [lrc.red](https://lrc.red) / BiniLyrics (BiniLyrics now redirects to lrc.red, so both names share one backend), and [LRCLIB](https://lrclib.net). The active provider and any required uploader/maker credit are shown with the lyrics; right-click the island to open the attribution link.
+- **Where:** inside the mod's storage folder (`lyrics` subfolder), one small file per song and provider configuration.
+- **What's inside:** when fetching lyrics, the title, artist, album, and duration of the track being shown are sent to enabled providers to look up matching lyrics. The retrieved lyrics, provider/attribution metadata, and track metadata are then saved locally in the cache on your PC. A Spicy API key, if you enter one, is stored in Windhawk mod settings, is sent only as an Authorization header to `api.spicylyrics.org`, and is never written into the lyrics cache or logs.
+- **Size & expiry:** capped at 25 MB by default (10 / 25 / 100 MB or Off in settings); the least recently used files are deleted first. Only songs that have lyrics are cached. Spicy entries expire after at most 30 days; lrc.red / BiniLyrics and LRCLIB entries after at most 90 days. Songs without lyrics and failed requests are never saved. Changing the enabled providers bypasses the old configuration's cache entry and fetches again.
 - **Turn it off:** Mod Settings > Modules > "Lyrics cache (disk)", or set the size limit to Off. Lyrics are then not read from or written to disk at all.
 - **Clear it:** right-click the island > "Clear lyrics cache" (shows how many songs and how much space it uses).
 - **By hand:** you can clear or delete the cache at any time. It is stored in Windhawk's mod storage and is automatically cleaned up if the mod is uninstalled.
@@ -555,16 +555,31 @@ We love community contributions! To ensure high-quality updates, please follow t
     $description: Adds a lyrics button to the media player controls to toggle an immersive lyrics view over the media tab. Can also be toggled from the right-click menu.
   - Lyrics: false
     $name: Lyrics module
-    $description: Shows synced lyrics for the current track (fetched from LRCLIB, a free open-source lyrics database) while the island is expanded. Scroll to the Lyrics tab to view them.
+    $description: "Shows synced lyrics for the current track while the island is expanded. Providers are tried in this order when enabled: Spicy Lyrics (own key required), lrc.red / BiniLyrics, then LRCLIB. Scroll to the Lyrics tab to view them."
+  - LyricsProviderSpicy: false
+    $name: Lyrics provider - Spicy Lyrics
+    $description: "Off by default. Spicy Lyrics API access is invitation/approved-app only and needs your own API key below; no key is bundled. A native client also needs explicit no-Origin client access or an appropriate approved key from Spicy. When enabled with a key, title, artist, album and duration are sent to api.spicylyrics.org. Attribution is shown with the lyrics and cached Spicy lyrics expire within 30 days."
+  - SpicyLyricsApiKey: ""
+    $name: Spicy Lyrics API key (your own)
+    $description: "Bring your own approved Spicy Lyrics API key. Stored in Windhawk mod settings, sent only to api.spicylyrics.org as an Authorization Bearer header, never logged and never written to the lyrics cache. Leave blank to keep Spicy disabled in practice. Do not share a secret key."
+  - LyricsProviderLrcRed: true
+    $name: Lyrics provider - lrc.red / BiniLyrics
+    $description: "On by default. BiniLyrics now redirects to lrc.red, so this is one provider using the same backend, not two duplicate requests. Title, artist, album and duration are sent to lrc.red (the BiniLyrics-compatible endpoint is only a fallback). Lyrics are credited to lrc.red / BiniLyrics with a link in the right-click menu."
+  - LyricsProviderContactEmail: ""
+    $name: Lyrics provider contact email (lrc.red)
+    $description: "Optional but recommended by lrc.red: your contact email is included in the identifying User-Agent sent to lrc.red, together with the app name and project link. Leave blank if you do not want to send an email; no address is invented for you."
+  - LyricsProviderLrclib: true
+    $name: Lyrics provider - LRCLIB
+    $description: "On by default. Title, artist, album and duration are sent to lrclib.net when earlier enabled providers do not return real per-word timing. Lyrics are credited to LRCLIB."
   - LyricsVisualizer: true
     $name: Show visualizer in Lyrics tab
     $description: Shows a small live audio waveform next to the Lyrics title while a track is playing.
   - KaraokeLyrics: true
-    $name: Karaoke-style glow
-    $description: Lights up the active lyric line progressively, left to right, in sync with the song.
+    $name: Karaoke-style glow (word timing only)
+    $description: Lights up the active lyric line progressively only when a provider supplies real per-word or per-syllable timing. Lines with line timing only stay fully lit, with no estimated karaoke wipe.
   - KaraokeLetterGlow: true
     $name: Karaoke letter glow
-    $description: As the karaoke light sweeps across the line, letters near the wipe boundary softly glow, then fade out behind it.
+    $description: As the karaoke light sweeps across a word-timed line, letters near the wipe boundary softly glow, then fade out behind it.
   - LyricsOffsetMs: 0
     $name: Lyrics sync offset - speakers / wired (ms)
     $description: "Fine-tunes lyric timing in milliseconds (-3000 to 3000, 1 ms steps). Positive = lyrics appear EARLIER, negative = LATER. Raise it if lyrics feel late, lower it if they feel early. Applies to every lyric view (Lyrics tab, collapsed pill, media-tab panel and the karaoke wipe). This value is used whenever the default audio output is NOT a Bluetooth device. You can also nudge it from the right-click menu under Lyrics sync."
@@ -576,7 +591,7 @@ We love community contributions! To ensure high-quality updates, please follow t
     $description: By default the lines above and below the active line are only a faint ghost. Turn this on to make them clearly readable.
   - LyricsCache: true
     $name: Lyrics cache (disk)
-    $description: Instant lyrics, less load on LRCLIB, tiny disk use, clearable anytime. Stored in the mod's storage folder. Turn off to stop all lyrics disk reads and writes.
+    $description: Instant lyrics, less load on provider servers, tiny disk use, clearable anytime. Stored in the mod's storage folder with provider and attribution metadata. Spicy entries expire within 30 days; other providers within 90 days. Turn off to stop all lyrics disk reads and writes.
   - LyricsCacheMaxMB: '25'
     $name: Lyrics cache size limit
     $description: Least recently used files are deleted once the cache grows past this. Off disables the disk cache.
@@ -8755,6 +8770,11 @@ struct Settings {
     bool lyricsPinnedFirst = false;  // Lyrics tab is the first tab of the expanded media view (right-click toggle)
     bool lyricsCache = true;       // Modules.LyricsCache
     int lyricsCacheMaxMB = 25;     // Modules.LyricsCacheMaxMB; 0 = disk cache off
+    bool lyricsProviderSpicy = false;   // Modules.LyricsProviderSpicy (BYOK, off by default)
+    bool lyricsProviderLrcRed = true;   // Modules.LyricsProviderLrcRed (lrc.red / BiniLyrics)
+    bool lyricsProviderLrclib = true;   // Modules.LyricsProviderLrclib
+    std::wstring spicyLyricsApiKey;     // Modules.SpicyLyricsApiKey; never logged
+    std::wstring lyricsProviderContactEmail;  // Modules.LyricsProviderContactEmail
     bool mediaTabLyrics = false;   // lyrics side panel in the expanded media tab
     int autoHideIdleSeconds = 0;
     bool autoHideFullscreen = true;
@@ -9253,8 +9273,46 @@ struct LyricsSnapshot {
     bool fetching = false;
     std::wstring matchedTitle;
     std::wstring matchedArtist;
+    std::wstring provider;          // display name, e.g. "lrc.red / BiniLyrics"
+    std::wstring attributionText;   // visible credit shown with the lyrics
+    std::wstring attributionUrl;    // validated https link for the right-click menu
+    bool wordSynced = false;        // at least one line carries real word/syllable timing
+    int quality = -1;               // 3 real word, 2 model/mismatched word, 1 line, 0 plain
+    int64_t ttlSec = 0;             // cache lifetime chosen by the provider
     LyricsLines lines;
 };
+
+// Attribution links come from provider responses or the on-disk cache, so only
+// https links on the providers' own hosts may ever be opened from the menu.
+inline bool IsSafeLyricsAttributionUrl(const std::wstring& url) {
+    if (url.size() < 12 || url.size() > 512) return false;
+    for (wchar_t c : url) {
+        if (c <= 0x20 || c == 0x7F || c == L'"' || c == L'<' || c == L'>') return false;
+    }
+    std::wstring lower = url;
+    for (wchar_t& c : lower) c = static_cast<wchar_t>(towlower(c));
+    if (lower.rfind(L"https://", 0) != 0) return false;
+    const size_t hostBegin = 8;
+    size_t hostEnd = lower.find_first_of(L"/?#", hostBegin);
+    if (hostEnd == std::wstring::npos) hostEnd = lower.size();
+    std::wstring host = lower.substr(hostBegin, hostEnd - hostBegin);
+    if (host.find(L'@') != std::wstring::npos) return false;  // no userinfo
+    const size_t colon = host.find(L':');
+    if (colon != std::wstring::npos) {
+        if (host.substr(colon) != L":443") return false;
+        host.resize(colon);
+    }
+    static const wchar_t* const kHosts[] = {L"lrc.red", L"lrclib.net", L"spicylyrics.org"};
+    for (const wchar_t* allowed : kHosts) {
+        const std::wstring a = allowed;
+        if (host == a) return true;
+        if (host.size() > a.size() + 1 && host.compare(host.size() - a.size(), a.size(), a) == 0 &&
+            host[host.size() - a.size() - 1] == L'.') {
+            return true;
+        }
+    }
+    return false;
+}
 
 // ── Quick Lookup state ───────────────────────────────────────────────────────
 enum class LookupStatus {
@@ -11995,6 +12053,29 @@ void LoadSettings() {
             if (parsed > 0) capMb = ClampInt(parsed, 1, 1024);
         }
         next.lyricsCacheMaxMB = capMb;
+    }
+    next.lyricsProviderSpicy = Wh_GetIntSetting(L"Modules.LyricsProviderSpicy") != 0;
+    next.lyricsProviderLrcRed = Wh_GetIntSetting(L"Modules.LyricsProviderLrcRed") != 0;
+    next.lyricsProviderLrclib = Wh_GetIntSetting(L"Modules.LyricsProviderLrclib") != 0;
+    {
+        // Keys and contact emails end up in HTTP headers / User-Agent, so any
+        // whitespace or control character makes the value unusable rather than
+        // something to escape around. The key is never logged anywhere.
+        auto cleanHeaderValue = [](std::wstring v, size_t maxLen) {
+            const size_t a = v.find_first_not_of(L" \t\r\n\"'");
+            if (a == std::wstring::npos) return std::wstring();
+            const size_t b = v.find_last_not_of(L" \t\r\n\"'");
+            v = v.substr(a, b - a + 1);
+            if (v.size() > maxLen) return std::wstring();
+            for (wchar_t c : v) {
+                if (c <= 0x20 || c == 0x7F) return std::wstring();
+            }
+            return v;
+        };
+        next.spicyLyricsApiKey = cleanHeaderValue(
+            GetStringSettingCopy(L"Modules.SpicyLyricsApiKey"), 512);
+        next.lyricsProviderContactEmail = cleanHeaderValue(
+            GetStringSettingCopy(L"Modules.LyricsProviderContactEmail"), 254);
     }
     const std::wstring hideSec = GetStringSettingWithFallback(L"Behavior.AutoHideIdleSeconds", L"Appearance.AutoHideIdleSeconds");
     next.autoHideIdleSeconds = hideSec.empty() ? 0 : _wtoi(hideSec.c_str());
@@ -15880,7 +15961,7 @@ struct HttpResult {
     }
 };
 
-HttpResult HttpGetEx(const wchar_t* host, const wchar_t* path, bool https, const wchar_t* userAgent, bool allowRedirects = true) {
+HttpResult HttpGetEx(const wchar_t* host, const wchar_t* path, bool https, const wchar_t* userAgent, bool allowRedirects = true, const wchar_t* extraHeaders = nullptr) {
     HttpResult result;
     HINTERNET hSession = WinHttpOpen(userAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -15905,7 +15986,9 @@ HttpResult HttpGetEx(const wchar_t* host, const wchar_t* path, bool https, const
                 WinHttpCloseHandle(hSession);
                 return result;
             }
-            if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+            if (WinHttpSendRequest(hRequest,
+                                   extraHeaders ? extraHeaders : WINHTTP_NO_ADDITIONAL_HEADERS,
+                                   extraHeaders ? static_cast<DWORD>(wcslen(extraHeaders)) : 0,
                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(hRequest, nullptr)) {
                 DWORD status = 0;
@@ -16831,7 +16914,8 @@ std::atomic<uint64_t> g_lyricsCacheBytes{0};
 
 namespace LyricsCache {
 
-constexpr int64_t kFoundTtlSec = 90LL * 24 * 3600;     // found lyrics: refetched after 90 days
+constexpr int64_t kFoundTtlSec = 90LL * 24 * 3600;     // lrc.red / LRCLIB: refetched after 90 days
+constexpr int64_t kSpicyTtlSec = 30LL * 24 * 3600;     // Spicy Lyrics terms: cache at most 30 days
 constexpr int64_t kNotFoundTtlSec = 3LL * 24 * 3600;   // "not found": retried after 3 days
 constexpr size_t kMemoryCapacity = 30;
 constexpr int kLooseDurationToleranceSec = 3;          // browsers disagree by a second or two
@@ -16842,7 +16926,8 @@ enum class Status { Found, NotFound };
 
 struct Keys {
     std::wstring loose;      // normalized artist|title
-    std::wstring full;       // normalized artist|title|album|durationSec
+    std::wstring full;       // normalized artist|title|album|durationSec|cfg=<providers>
+    std::wstring configSignature;  // enabled-provider set this entry was fetched with
     int durationSec = 0;
     uint64_t looseHash = 0;
     uint64_t fullHash = 0;
@@ -16855,6 +16940,13 @@ struct Entry {
     int durationSec = 0;
     std::wstring looseKey;
     std::wstring fullKey;
+    std::wstring configSignature;
+    std::wstring provider;
+    std::wstring attributionText;
+    std::wstring attributionUrl;
+    bool wordSynced = false;
+    int quality = -1;
+    int64_t ttlSec = kFoundTtlSec;
     uint64_t looseHash = 0;
     uint64_t fullHash = 0;
     std::vector<LyricsLine> lines;
@@ -16929,11 +17021,17 @@ std::wstring NormalizePart(const std::wstring& in) {
 }
 
 Keys BuildKeys(const std::wstring& title, const std::wstring& artist,
-               const std::wstring& album, int64_t endTicks) {
+               const std::wstring& album, int64_t endTicks,
+               const std::wstring& configSignature) {
     Keys k;
+    k.configSignature = configSignature;
     k.durationSec = endTicks > 0 ? static_cast<int>(static_cast<double>(endTicks) / 10000000.0 + 0.5) : 0;
     k.loose = NormalizePart(artist) + L"|" + NormalizePart(title);
-    k.full = k.loose + L"|" + NormalizePart(album) + L"|" + std::to_wstring(k.durationSec);
+    // The provider configuration is part of the full key (and checked again on
+    // loose hits) so enabling Spicy or lrc.red later never serves an older
+    // line-only result fetched without them.
+    k.full = k.loose + L"|" + NormalizePart(album) + L"|" + std::to_wstring(k.durationSec) +
+             L"|cfg=" + configSignature;
     k.looseHash = HashKey(k.loose);
     k.fullHash = HashKey(k.full);
     return k;
@@ -16951,9 +17049,16 @@ bool DurationCompatible(int a, int b) {
     return std::abs(a - b) <= kLooseDurationToleranceSec;
 }
 
+int64_t EffectiveTtlSec(const Entry& e) {
+    if (e.status != Status::Found) return kNotFoundTtlSec;
+    const int64_t cap = e.provider == L"Spicy Lyrics" ? kSpicyTtlSec : kFoundTtlSec;
+    if (e.ttlSec <= 0) return cap;
+    return std::min(e.ttlSec, cap);
+}
+
 bool EntryExpired(const Entry& e, int64_t nowUnix) {
     if (e.savedAt <= 0 || e.savedAt > nowUnix + 86400) return true;  // missing or future-dated
-    return (nowUnix - e.savedAt) > (e.status == Status::Found ? kFoundTtlSec : kNotFoundTtlSec);
+    return (nowUnix - e.savedAt) > EffectiveTtlSec(e);
 }
 
 void CountersAdjust(int dCount, int64_t dBytes) {
@@ -17016,6 +17121,7 @@ const Entry* FindInMemory(const Keys& k, int64_t nowUnix) {
     for (int i = static_cast<int>(mem.size()) - 1; i >= 0; --i) {
         const Entry& e = mem[static_cast<size_t>(i)];
         if (EntryExpired(e, nowUnix)) continue;
+        if (e.configSignature != k.configSignature) continue;
         if (e.fullKey == k.full) {
             exactIdx = i;
             break;
@@ -17077,26 +17183,39 @@ std::wstring SingleLine(std::wstring s) {
 }
 
 // File layout (UTF-8):
-//   DIWLC 2            <- magic + format version (anything else = miss + delete)
-//   saved=<unix>       <- (PeekHeader relies on saved/status being lines 2 and 3)
+//   DIWLC 3            <- magic + format version (anything else = miss + delete)
+//   saved=<unix>       <- (PeekHeader relies on saved/status/ttl/provider near the top)
 //   status=found|notfound
-//   synced=1|0
+//   ttl=<sec>          <- provider cache lifetime (Spicy <= 30 days, others <= 90)
+//   provider=<display name>
+//   cfg=<provider configuration signature>
+//   synced=1|0 / word=1|0 / quality=<0..3>
 //   dur=<sec>
 //   lkey=<normalized artist|title>
-//   fkey=<normalized artist|title|album|dur>
+//   fkey=<normalized artist|title|album|dur|cfg=...>
+//   attribution=<visible credit> / attributionUrl=<validated https link>
 //   title=... / artist=...   (informational only)
 //   ---
 //   body: synced -> "<timeMs>\t<endMs>\t<words>\t<text>\n" per line, plain -> "<text>\n" per line
-//         <words> = "<startMs>:<charStart>,..." (empty without word timing). Version 1 had no endMs/words.
+//         <words> = "<startMs>:<charStart>,..." (empty without word timing).
+// Version 2 entries (LRCLIB only, no provider/attribution/config) are treated as
+// misses and deleted, so the first play after upgrading refetches with providers.
 std::string SerializeEntry(const Entry& e, const std::wstring& title, const std::wstring& artist) {
     std::string out;
-    out += "DIWLC 2\n";
+    out += "DIWLC 3\n";
     out += "saved=" + std::to_string(e.savedAt) + "\n";
     out += (e.status == Status::Found) ? "status=found\n" : "status=notfound\n";
+    out += "ttl=" + std::to_string(EffectiveTtlSec(e)) + "\n";
+    out += "provider=" + WideToUtf8(SingleLine(e.provider)) + "\n";
+    out += "cfg=" + WideToUtf8(SingleLine(e.configSignature)) + "\n";
     out += e.synced ? "synced=1\n" : "synced=0\n";
+    out += e.wordSynced ? "word=1\n" : "word=0\n";
+    out += "quality=" + std::to_string(e.quality) + "\n";
     out += "dur=" + std::to_string(e.durationSec) + "\n";
     out += "lkey=" + WideToUtf8(e.looseKey) + "\n";
     out += "fkey=" + WideToUtf8(e.fullKey) + "\n";
+    out += "attribution=" + WideToUtf8(SingleLine(e.attributionText)) + "\n";
+    out += "attributionUrl=" + WideToUtf8(SingleLine(e.attributionUrl)) + "\n";
     out += "title=" + WideToUtf8(SingleLine(title)) + "\n";
     out += "artist=" + WideToUtf8(SingleLine(artist)) + "\n";
     out += "---\n";
@@ -17142,7 +17261,7 @@ bool ParseEntry(const std::string& data, Entry* out) {
     };
 
     std::string line;
-    if (!nextLine(&line) || line != "DIWLC 2") return false;
+    if (!nextLine(&line) || line != "DIWLC 3") return false;
 
     Entry e;
     bool haveSaved = false, haveStatus = false, haveLoose = false, haveFull = false, headerEnded = false;
@@ -17161,8 +17280,23 @@ bool ParseEntry(const std::string& data, Entry* out) {
         } else if (key == "status") {
             if (val == "found") { e.status = Status::Found; haveStatus = true; }
             else if (val == "notfound") { e.status = Status::NotFound; haveStatus = true; }
+        } else if (key == "ttl") {
+            e.ttlSec = static_cast<int64_t>(strtoll(val.c_str(), nullptr, 10));
+        } else if (key == "provider") {
+            e.provider = Utf8ToWide(val.substr(0, 128));
+        } else if (key == "cfg") {
+            e.configSignature = Utf8ToWide(val.substr(0, 128));
         } else if (key == "synced") {
             e.synced = (val == "1");
+        } else if (key == "word") {
+            e.wordSynced = (val == "1");
+        } else if (key == "quality") {
+            e.quality = std::clamp(static_cast<int>(strtol(val.c_str(), nullptr, 10)), -1, 3);
+        } else if (key == "attribution") {
+            e.attributionText = Utf8ToWide(val.substr(0, 1024));
+        } else if (key == "attributionUrl") {
+            e.attributionUrl = Utf8ToWide(val.substr(0, 512));
+            if (!IsSafeLyricsAttributionUrl(e.attributionUrl)) e.attributionUrl.clear();
         } else if (key == "dur") {
             e.durationSec = static_cast<int>(strtol(val.c_str(), nullptr, 10));
         } else if (key == "lkey") {
@@ -17282,7 +17416,7 @@ bool LookupDisk(const Keys& k, int64_t nowUnix, Entry* out) {
         Entry e;
         uint64_t size = 0;
         const LoadResult r = LoadEntry(path, nowUnix, &e, &size);
-        if (r == LoadResult::Ok && e.fullKey == k.full) {  // key check also guards hash collisions
+        if (r == LoadResult::Ok && e.fullKey == k.full && e.configSignature == k.configSignature) {  // key check also guards hash collisions
             TouchFile(path);
             *out = std::move(e);
             return true;
@@ -17320,7 +17454,8 @@ bool LookupDisk(const Keys& k, int64_t nowUnix, Entry* out) {
             continue;
         }
         if (r != LoadResult::Ok) continue;
-        if (e.looseKey != k.loose || !DurationCompatible(e.durationSec, k.durationSec)) continue;
+        if (e.looseKey != k.loose || e.configSignature != k.configSignature ||
+            !DurationCompatible(e.durationSec, k.durationSec)) continue;
 
         const int delta = (e.durationSec > 0 && k.durationSec > 0) ? std::abs(e.durationSec - k.durationSec) : 0;
         const int score = delta + (e.status == Status::NotFound ? 1000 : 0);  // prefer real lyrics
@@ -17366,20 +17501,21 @@ void WriteEntryToDisk(const Entry& e, const std::wstring& title, const std::wstr
     g_cleanupDue = true;
 }
 
-// Reads just enough of a file to know its saved-at stamp and status.
-bool PeekHeader(const std::wstring& path, int64_t* savedAt, bool* found) {
+// Reads just enough of a file to know its saved-at stamp, status and provider TTL.
+bool PeekHeader(const std::wstring& path, int64_t* savedAt, bool* found, int64_t* ttlSec,
+                bool* spicy) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
-    char buf[256];
+    char buf[512];
     DWORD got = 0;
     const BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
     CloseHandle(h);
     if (!ok || got < 24) return false;
     buf[got] = '\0';
 
-    static const char kMagicLine[] = "DIWLC 2\n";
+    static const char kMagicLine[] = "DIWLC 3\n";
     if (strncmp(buf, kMagicLine, sizeof(kMagicLine) - 1) != 0) return false;
     const char* p = buf + sizeof(kMagicLine) - 1;
     if (strncmp(p, "saved=", 6) != 0) return false;
@@ -17394,6 +17530,18 @@ bool PeekHeader(const std::wstring& path, int64_t* savedAt, bool* found) {
     } else {
         return false;
     }
+    nl = strchr(p, '\n');
+    if (!nl) return false;
+    p = nl + 1;
+    if (strncmp(p, "ttl=", 4) != 0) return false;
+    *ttlSec = static_cast<int64_t>(strtoll(p + 4, nullptr, 10));
+    nl = strchr(p, '\n');
+    if (!nl) return false;
+    p = nl + 1;
+    static const char kProviderPrefix[] = "provider=";
+    if (strncmp(p, kProviderPrefix, sizeof(kProviderPrefix) - 1) != 0) return false;
+    p += sizeof(kProviderPrefix) - 1;
+    *spicy = strncmp(p, "Spicy Lyrics", 12) == 0;
     return *savedAt > 0;
 }
 
@@ -17427,11 +17575,16 @@ void CleanupPass(uint64_t capBytes) {
                 if (!EndsWith(name, L".lrc")) continue;
 
                 int64_t savedAt = 0;
+                int64_t ttlSec = 0;
                 bool found = false;
-                bool drop = !PeekHeader(path, &savedAt, &found);
+                bool spicy = false;
+                bool drop = !PeekHeader(path, &savedAt, &found, &ttlSec, &spicy);
                 if (!drop) {
-                    // Not-found entries are no longer kept at all.
-                    drop = !found || savedAt > nowUnix + 86400 || (nowUnix - savedAt) > kFoundTtlSec;
+                    // Not-found entries are no longer kept at all. Spicy entries
+                    // are swept at 30 days even if a tampered header claims more.
+                    const int64_t cap = spicy ? kSpicyTtlSec : kFoundTtlSec;
+                    const int64_t ttl = ttlSec > 0 ? std::min(ttlSec, cap) : cap;
+                    drop = !found || savedAt > nowUnix + 86400 || (nowUnix - savedAt) > ttl;
                 }
                 if (drop) {
                     DeleteFileW(path.c_str());
@@ -17543,6 +17696,12 @@ void FillSnapshot(const Entry& e, const std::wstring& title, const std::wstring&
     if (e.status == Status::Found) {
         out->hasData = true;
         out->synced = e.synced;
+        out->provider = e.provider;
+        out->attributionText = e.attributionText;
+        out->attributionUrl = e.attributionUrl;
+        out->wordSynced = e.wordSynced;
+        out->quality = e.quality;
+        out->ttlSec = EffectiveTtlSec(e);
         out->lines = LyricsLines(std::vector<LyricsLine>(e.lines));
     } else {
         out->notFound = true;
@@ -17586,6 +17745,14 @@ void Store(const Keys& k, Status status, const LyricsSnapshot& snap, bool diskOn
     e.durationSec = k.durationSec;
     e.looseKey = k.loose;
     e.fullKey = k.full;
+    e.configSignature = k.configSignature;
+    e.provider = snap.provider;
+    e.attributionText = snap.attributionText;
+    e.attributionUrl = IsSafeLyricsAttributionUrl(snap.attributionUrl) ? snap.attributionUrl
+                                                                        : std::wstring();
+    e.wordSynced = snap.wordSynced;
+    e.quality = snap.quality;
+    e.ttlSec = snap.ttlSec;
     e.looseHash = k.looseHash;
     e.fullHash = k.fullHash;
     if (status == Status::Found) e.lines = snap.lines.vec();
@@ -17706,7 +17873,13 @@ bool ExtractJsonNumberField(const std::string& json, const char* key, double* ou
 struct LyricsPick {
     bool found = false;
     bool synced = false;
+    bool wordSynced = false;
+    int quality = -1;  // 3 real word, 2 model/mismatched word, 1 line, 0 plain
     int score = -1;
+    std::wstring provider;
+    std::wstring attributionText;
+    std::wstring attributionUrl;
+    int64_t ttlSec = 0;
     std::vector<LyricsLine> lines;
 };
 
@@ -17780,11 +17953,19 @@ void ConsiderLyricsBody(const std::string& body, const std::wstring& wantTitle,
         if (durDiff >= 0) score += durDiff <= 2 ? 40 : (durDiff <= 5 ? 25 : 5);
         if (synced) score += 20;
         if (wordSynced) score += 15;
+        const int quality = wordSynced ? (durDiff > 3 ? 2 : 3) : (synced ? 1 : 0);
 
-        if (!best->found || score > best->score) {
+        if (!best->found || quality > best->quality ||
+            (quality == best->quality && score > best->score)) {
             best->found = true;
             best->synced = synced;
+            best->wordSynced = wordSynced;
+            best->quality = quality;
             best->score = score;
+            best->provider = L"LRCLIB";
+            best->attributionText = L"Lyrics: LRCLIB";
+            best->attributionUrl = L"https://lrclib.net";
+            best->ttlSec = LyricsCache::kFoundTtlSec;
             best->lines = std::move(lines);
         }
     }
@@ -17824,7 +18005,7 @@ bool FetchLyricsFromLrclib(const std::wstring& title, const std::wstring& artist
         }
         return true;
     };
-    auto haveSynced = [&]() { return pick->found && pick->synced; };
+    auto haveWordSynced = [&]() { return pick->found && pick->quality >= 3; };
 
     // 1) exact lookup with the metadata exactly as reported
     {
@@ -17835,24 +18016,1045 @@ bool FetchLyricsFromLrclib(const std::wstring& title, const std::wstring& artist
     }
 
     // 2) exact lookup with a cleaned title and the main artist only
-    if (!haveSynced() && (searchTitle != title || searchArtist != artist)) {
+    if (!haveWordSynced() && (searchTitle != title || searchArtist != artist)) {
         std::wstring path = L"/api/get?track_name=" + enc(searchTitle) + L"&artist_name=" + enc(searchArtist);
         if (durationSec > 0) path += L"&duration=" + std::to_wstring(durationSec);
         if (!handle(request(path), true)) return pick->found;
     }
 
     // 3) tolerant free-text search, results scored and filtered
-    if (!haveSynced()) {
+    if (!haveWordSynced()) {
         const std::wstring path = L"/api/search?q=" + enc(searchTitle + L" " + searchArtist);
         if (!handle(request(path), false)) return pick->found;
     }
 
-    // 4) title-only search (artist spelled differently, or wrong artist in metadata)
-    if (!haveSynced()) {
+    // 4) title-only search (artist spelled differently, or wrong artist in metadata).
+    // Skipped once line lyrics exist: earlier steps already had their chance
+    // to find word timing, and this is the loosest, riskiest match.
+    if (!haveWordSynced() && !(pick->found && pick->synced)) {
         const std::wstring path = L"/api/search?track_name=" + enc(searchTitle);
         if (!handle(request(path), false)) return pick->found;
     }
 
+    return pick->found;
+}
+
+// ── Lyrics providers: Spicy Lyrics, lrc.red / BiniLyrics, LRCLIB ────────────
+// Order is Spicy (only when enabled with the user's own key), then
+// lrc.red / BiniLyrics, then LRCLIB. A provider that returns only line or
+// plain lyrics becomes the fallback while later providers are still asked for
+// real per-word/per-syllable timing. Quality: 3 = real word timing,
+// 2 = word timing that is model-generated or duration-mismatched (kept, but
+// not trusted enough to stop the search), 1 = line timing, 0 = plain text.
+struct LyricsProviderConfig {
+    bool spicy = false;
+    bool lrcRed = true;
+    bool lrclib = true;
+    std::wstring spicyApiKey;    // never logged, never cached
+    std::wstring contactEmail;   // optional lrc.red User-Agent contact
+
+    // What the disk/memory cache keys on: the enabled set plus key presence.
+    // The key value itself is deliberately not part of any stored signature.
+    std::wstring CacheSignature() const {
+        std::wstring sig = L"spicy=";
+        sig += (spicy && !spicyApiKey.empty()) ? L"1" : L"0";
+        sig += L";lrc=";
+        sig += lrcRed ? L"1" : L"0";
+        sig += L";lrclib=";
+        sig += lrclib ? L"1" : L"0";
+        return sig;
+    }
+
+    // In-memory only: lets the lyrics thread notice a key change and refetch
+    // the current track once, bypassing the cache. Never stored or logged.
+    std::wstring ChangeSignature() const {
+        uint64_t h = 14695981039346656037ULL;
+        for (wchar_t c : spicyApiKey) {
+            h ^= static_cast<uint64_t>(static_cast<uint16_t>(c));
+            h *= 1099511628211ULL;
+        }
+        wchar_t buf[32] = {};
+        swprintf_s(buf, L"%016llx", static_cast<unsigned long long>(h));
+        return CacheSignature() + L";key=" + buf;
+    }
+};
+
+struct LyricsProviderOutcome {
+    LyricsPick pick;
+    bool definitive = true;  // false on network / 429 / 5xx: retry later, do not cache as final
+};
+
+void MergeLyricsPick(LyricsPick* best, LyricsPick candidate) {
+    if (!candidate.found) return;
+    if (!best->found || candidate.quality > best->quality ||
+        (candidate.quality == best->quality && candidate.score > best->score &&
+         best->provider == candidate.provider)) {
+        *best = std::move(candidate);
+    }
+}
+
+bool LyricsLinesHaveWords(const std::vector<LyricsLine>& lines) {
+    for (const LyricsLine& line : lines) {
+        if (!line.words.empty()) return true;
+    }
+    return false;
+}
+
+std::string LowerAsciiCopy(std::string s) {
+    for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::wstring CleanProviderText(const std::string& utf8, size_t maxChars) {
+    std::wstring w = SharedJson::FromUtf8(utf8);
+    for (wchar_t& c : w) {
+        if (c < 0x20 || c == 0x7F) c = L' ';
+    }
+    w = TrimLyricsText(w);
+    if (w.size() > maxChars) w.resize(maxChars);
+    return TrimLyricsText(w);
+}
+
+bool ValidContactEmail(const std::wstring& email) {
+    if (email.size() < 5 || email.size() > 254) return false;
+    const size_t at = email.find(L'@');
+    if (at == std::wstring::npos || at == 0 || at + 3 >= email.size()) return false;
+    if (email.find(L'@', at + 1) != std::wstring::npos) return false;
+    if (email.find(L'.', at) == std::wstring::npos) return false;
+    for (wchar_t c : email) {
+        if (c <= 0x20 || c == 0x7F || c == L'(' || c == L')' || c == L';' || c == L'<' ||
+            c == L'>' || c == L'"') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Identifying User-Agent for lrc.red (app + project link + optional contact)
+// and Spicy. No email is ever invented: blank or invalid means none is sent.
+std::wstring ProviderUserAgent(const LyricsProviderConfig& config) {
+    std::wstring ua = L"DynamicIslandForWindows/" WH_MOD_VERSION
+                      L" (+https://github.com/devcode90/Dynamic-Island-for-Windows";
+    if (ValidContactEmail(config.contactEmail)) {
+        ua += L"; contact: " + config.contactEmail;
+    }
+    ua += L")";
+    return ua;
+}
+
+bool IsTransientHttp(const HttpResult& r) {
+    return !r.ok || r.status == 429 || r.status >= 500 ||
+           (r.status == 200 && r.body.empty()) || (r.status >= 300 && r.status < 400);
+}
+
+bool ParseProviderJson(const std::string& body, SharedJson::Json* out) {
+    return body.size() <= 4u * 1024u * 1024u && SharedJson::ParseJson(body, out);
+}
+
+const SharedJson::Json* JsonGetAny(const SharedJson::Json& obj,
+                                   std::initializer_list<const char*> keys) {
+    for (const char* key : keys) {
+        if (const SharedJson::Json* v = obj.Get(key)) return v;
+    }
+    return nullptr;
+}
+
+std::string JsonStringAny(const SharedJson::Json& obj, std::initializer_list<const char*> keys) {
+    const SharedJson::Json* v = JsonGetAny(obj, keys);
+    return v && v->type == SharedJson::Json::Type::String ? v->str : std::string();
+}
+
+double JsonNumberAny(const SharedJson::Json& obj, std::initializer_list<const char*> keys,
+                     double fallback = -1.0) {
+    const SharedJson::Json* v = JsonGetAny(obj, keys);
+    if (!v) return fallback;
+    if (v->type == SharedJson::Json::Type::Number) return v->num;
+    if (v->type == SharedJson::Json::Type::String && !v->str.empty() && v->str.size() < 32) {
+        char* end = nullptr;
+        const double d = strtod(v->str.c_str(), &end);
+        if (end != v->str.c_str()) return d;
+    }
+    return fallback;
+}
+
+bool JsonBoolAny(const SharedJson::Json& obj, std::initializer_list<const char*> keys) {
+    const SharedJson::Json* v = JsonGetAny(obj, keys);
+    if (!v) return false;
+    if (v->type == SharedJson::Json::Type::Bool) return v->b;
+    if (v->type == SharedJson::Json::Type::Number) return v->num != 0.0;
+    if (v->type == SharedJson::Json::Type::String) {
+        const std::string s = LowerAsciiCopy(v->str);
+        return s == "true" || s == "1" || s == "yes";
+    }
+    return false;
+}
+
+// Artist/album fields arrive as a string, an object with a name, or an array
+// of either, depending on the provider and endpoint.
+std::wstring JsonNameText(const SharedJson::Json* v, size_t maxChars) {
+    if (!v) return std::wstring();
+    if (v->type == SharedJson::Json::Type::String) return CleanProviderText(v->str, maxChars);
+    if (v->type == SharedJson::Json::Type::Object) {
+        return CleanProviderText(
+            JsonStringAny(*v, {"name", "artist_name", "artistName", "title", "album_name",
+                               "albumName"}),
+            maxChars);
+    }
+    if (v->type == SharedJson::Json::Type::Array) {
+        std::wstring out;
+        for (const SharedJson::Json& item : v->arr) {
+            const std::wstring name = JsonNameText(&item, maxChars);
+            if (name.empty()) continue;
+            if (!out.empty()) out += L", ";
+            out += name;
+            if (out.size() >= maxChars) break;
+        }
+        if (out.size() > maxChars) out.resize(maxChars);
+        return out;
+    }
+    return std::wstring();
+}
+
+double ProviderDurationSec(const SharedJson::Json& obj) {
+    double ms = JsonNumberAny(obj, {"durationMs", "duration_ms", "durationMillis"});
+    if (ms > 0) return ms / 1000.0;
+    double sec = JsonNumberAny(obj, {"duration", "durationSec", "duration_sec",
+                                     "durationSeconds", "length"});
+    if (sec > 3600.0 && sec < 3600000.0) sec /= 1000.0;  // milliseconds in disguise
+    return sec;
+}
+
+int ProviderDurationDiff(double candidateSec, int wantSec) {
+    if (candidateSec <= 0.0 || wantSec <= 0) return -1;
+    return std::abs(static_cast<int>(candidateSec + 0.5) - wantSec);
+}
+
+// Same wrong-song guards as the LRCLIB search: title must relate, a different
+// artist is only tolerated when the duration lines up, and a duration more
+// than 10 s off is a different cut whose sync would be wrong.
+bool ProviderCandidateAcceptable(const std::wstring& candTitle, const std::wstring& candArtist,
+                                 int durDiff, const std::wstring& wantTitle,
+                                 const std::wstring& wantArtist, bool trustedMatch) {
+    if (durDiff > 10) return false;
+    const int titleMatch = candTitle.empty() ? (trustedMatch ? 1 : 0)
+                                             : LyricsTextMatch(candTitle, wantTitle);
+    if (titleMatch == 0) return false;
+    if (!candArtist.empty() && !wantArtist.empty() &&
+        LyricsTextMatch(candArtist, wantArtist) == 0 &&
+        !(durDiff >= 0 && durDiff <= 3)) {
+        return false;
+    }
+    return true;
+}
+
+int ProviderCandidateScore(const std::wstring& candTitle, const std::wstring& candArtist,
+                           int durDiff, const std::wstring& wantTitle,
+                           const std::wstring& wantArtist) {
+    int score = LyricsTextMatch(candTitle, wantTitle) * 30;
+    if (!wantArtist.empty()) score += LyricsTextMatch(candArtist, wantArtist) * 20;
+    if (durDiff >= 0) score += durDiff <= 2 ? 40 : (durDiff <= 5 ? 25 : 5);
+    return score;
+}
+
+bool IsValidIsrc(const std::string& raw, std::string* normalized) {
+    std::string s;
+    for (char c : raw) {
+        if (c == '-' || c == ' ') continue;
+        s.push_back(static_cast<char>(toupper(static_cast<unsigned char>(c))));
+    }
+    if (s.size() != 12) return false;
+    auto isLetter = [](char c) { return c >= 'A' && c <= 'Z'; };
+    auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+    if (!isLetter(s[0]) || !isLetter(s[1])) return false;
+    for (size_t i = 2; i < 5; ++i) {
+        if (!isLetter(s[i]) && !isDigit(s[i])) return false;
+    }
+    for (size_t i = 5; i < 12; ++i) {
+        if (!isDigit(s[i])) return false;
+    }
+    if (normalized) *normalized = s;
+    return true;
+}
+
+bool IsValidSpotifyId(const std::string& s) {
+    if (s.size() != 22) return false;
+    for (char c : s) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::string ExtractIsrcFromUrl(const std::string& url) {
+    const std::string lower = LowerAsciiCopy(url);
+    const size_t at = lower.find("/s/");
+    if (at == std::string::npos) return std::string();
+    size_t begin = at + 3;
+    size_t end = begin;
+    while (end < url.size() && isalnum(static_cast<unsigned char>(url[end]))) ++end;
+    std::string isrc;
+    return IsValidIsrc(url.substr(begin, end - begin), &isrc) ? isrc : std::string();
+}
+
+// ── lrc.red / BiniLyrics ─────────────────────────────────────────────────────
+// BiniLyrics' endpoint now 307-redirects to lrc.red, so both names are one
+// provider and one backend: match, then search, then the Bini-compatible
+// endpoint only as a last fallback. Never two identical requests.
+struct LrcCandidate {
+    std::string isrc;
+    std::wstring title;
+    std::wstring artist;
+    double durationSec = -1.0;
+    std::string timingType;  // "word" / "line" / "none" / ""
+    bool byModel = false;
+    int promisedQuality = 0;
+    int score = 0;
+    int durDiff = -1;
+};
+
+void CollectLrcCandidates(const SharedJson::Json& node, std::vector<LrcCandidate>* out,
+                          int depth) {
+    if (depth > 8 || out->size() >= 64) return;
+    if (node.type == SharedJson::Json::Type::Array) {
+        for (const SharedJson::Json& item : node.arr) {
+            CollectLrcCandidates(item, out, depth + 1);
+        }
+        return;
+    }
+    if (node.type != SharedJson::Json::Type::Object) return;
+
+    std::string isrc;
+    const std::string rawIsrc = JsonStringAny(node, {"isrc", "ISRC", "isrc_code", "isrcCode"});
+    if (!IsValidIsrc(rawIsrc, &isrc)) {
+        isrc = ExtractIsrcFromUrl(JsonStringAny(
+            node, {"lyricsUrl", "lyrics_url", "ttml_url", "ttmlUrl", "url"}));
+    }
+    if (!isrc.empty()) {
+        LrcCandidate cand;
+        cand.isrc = isrc;
+        cand.title = CleanProviderText(
+            JsonStringAny(node, {"track_name", "trackName", "title", "name", "song_name",
+                                 "songName"}),
+            300);
+        cand.artist = JsonNameText(
+            JsonGetAny(node, {"artist_name", "artistName", "artist", "artists"}), 300);
+        cand.durationSec = ProviderDurationSec(node);
+        cand.timingType = LowerAsciiCopy(JsonStringAny(
+            node, {"timing_type", "timingType", "timing", "sync_type", "syncType"}));
+        cand.byModel = JsonBoolAny(node, {"byModel", "by_model", "isByModel", "modelGenerated",
+                                          "generated_by_model", "generatedByModel"});
+        const std::string source = LowerAsciiCopy(JsonStringAny(
+            node, {"source", "provider", "timing_source", "timingSource"}));
+        if (source.find("bymodel") != std::string::npos ||
+            source.find("by_model") != std::string::npos ||
+            source.find("model") != std::string::npos) {
+            cand.byModel = true;
+        }
+        cand.promisedQuality = cand.timingType == "word" ? (cand.byModel ? 2 : 3)
+                               : cand.timingType == "line" ? 1
+                                                           : 0;
+
+        bool merged = false;
+        for (LrcCandidate& existing : *out) {
+            if (existing.isrc != cand.isrc) continue;
+            if (existing.title.empty()) existing.title = cand.title;
+            if (existing.artist.empty()) existing.artist = cand.artist;
+            if (existing.durationSec <= 0) existing.durationSec = cand.durationSec;
+            existing.byModel = existing.byModel || cand.byModel;
+            existing.promisedQuality =
+                std::max(existing.promisedQuality, cand.promisedQuality);
+            if (existing.byModel && existing.promisedQuality == 3) {
+                existing.promisedQuality = 2;
+            }
+            merged = true;
+            break;
+        }
+        if (!merged) out->push_back(std::move(cand));
+    }
+
+    for (const auto& kv : node.obj) {
+        CollectLrcCandidates(kv.second, out, depth + 1);
+    }
+}
+
+LyricsProviderOutcome FetchLrcCandidate(const LrcCandidate& cand,
+                                        const LyricsProviderConfig& config) {
+    LyricsProviderOutcome outcome;
+    const std::wstring ua = ProviderUserAgent(config);
+    const std::wstring isrc = AsciiToWide(cand.isrc);
+
+    std::vector<LyricsLine> lines;
+    bool synced = false;
+    bool byModel = cand.byModel;
+
+    // The lyricsfile YAML is the same shape LRCLIB embeds, words included.
+    const HttpResult yaml = HttpGetEx(L"lrc.red",
+                                      (L"/s/" + isrc + L".lyricsfile.yaml").c_str(), true,
+                                      ua.c_str());
+    if (IsTransientHttp(yaml)) {
+        outcome.definitive = false;
+        return outcome;
+    }
+    if (yaml.status == 200 && !yaml.body.empty()) {
+        const std::wstring yamlWide = SharedJson::FromUtf8(yaml.body);
+        const std::wstring yamlLower = ToLowerCopy(yamlWide);
+        if (yamlLower.find(L"bymodel: true") != std::wstring::npos ||
+            yamlLower.find(L"by_model: true") != std::wstring::npos ||
+            yamlLower.find(L"bymodel:true") != std::wstring::npos ||
+            yamlLower.find(L"by_model:true") != std::wstring::npos) {
+            byModel = true;
+        }
+        lines = ParseLyricsFile(yamlWide);
+        synced = !lines.empty();
+    }
+
+    if (lines.empty()) {
+        const HttpResult lrc = HttpGetEx(L"lrc.red", (L"/s/" + isrc + L".lrc").c_str(), true,
+                                         ua.c_str());
+        if (IsTransientHttp(lrc)) {
+            outcome.definitive = false;
+            return outcome;
+        }
+        if (lrc.status == 200 && !lrc.body.empty()) {
+            const std::wstring text = SharedJson::FromUtf8(lrc.body);
+            lines = ParseSyncedLyrics(text);
+            synced = !lines.empty();
+            if (!synced) {
+                for (LyricsLine& line : ParsePlainLyrics(text)) {
+                    line.text = TrimLyricsText(line.text);
+                    if (!line.text.empty() && line.text.front() != L'[') {
+                        lines.push_back(std::move(line));
+                    }
+                }
+            }
+        }
+    }
+
+    if (lines.empty()) return outcome;  // definitive: nothing usable for this ISRC
+
+    const bool wordSynced = LyricsLinesHaveWords(lines);
+    LyricsPick& pick = outcome.pick;
+    pick.found = true;
+    pick.synced = synced;
+    pick.wordSynced = wordSynced;
+    pick.quality = wordSynced ? ((byModel || cand.durDiff > 3) ? 2 : 3) : (synced ? 1 : 0);
+    pick.score = cand.score;
+    pick.provider = L"lrc.red / BiniLyrics";
+    pick.attributionText = L"Lyrics: lrc.red / BiniLyrics";
+    pick.attributionUrl = L"https://lrc.red/s/" + isrc;
+    pick.ttlSec = LyricsCache::kFoundTtlSec;
+    pick.lines = std::move(lines);
+    return outcome;
+}
+
+LyricsProviderOutcome FetchLyricsFromLrcRed(const LyricsProviderConfig& config,
+                                            const std::wstring& title,
+                                            const std::wstring& artist,
+                                            const std::wstring& album, int durationSec) {
+    LyricsProviderOutcome outcome;
+    const std::wstring cleanTitle = CleanLyricsTitle(title);
+    const std::wstring mainArtist = PrimaryLyricsArtist(artist);
+    const std::wstring searchTitle = cleanTitle.empty() ? title : cleanTitle;
+    const std::wstring searchArtist = mainArtist.empty() ? artist : mainArtist;
+    const std::wstring ua = ProviderUserAgent(config);
+    auto enc = [](const std::wstring& s) { return AsciiToWide(UrlEncodeComponent(s)); };
+
+    std::vector<LrcCandidate> candidates;
+    bool trustedMatch = false;
+
+    auto collectFrom = [&](const HttpResult& r, bool trusted) -> bool {
+        if (IsTransientHttp(r)) {
+            outcome.definitive = false;
+            return false;
+        }
+        if (r.status == 200) {
+            SharedJson::Json root;
+            if (ParseProviderJson(r.body, &root)) {
+                CollectLrcCandidates(root, &candidates, 0);
+                trustedMatch = trusted;
+            }
+        }
+        return true;
+    };
+
+    // 1) Official match endpoint.
+    {
+        std::wstring path = L"/match.json?title=" + enc(searchTitle) +
+                            L"&artist=" + enc(searchArtist);
+        if (!album.empty()) path += L"&album=" + enc(album);
+        if (durationSec > 0) path += L"&duration=" + std::to_wstring(durationSec);
+        if (!collectFrom(HttpGetEx(L"lrc.red", path.c_str(), true, ua.c_str()), true)) {
+            return outcome;
+        }
+    }
+    // 2) Official search endpoint.
+    if (candidates.empty()) {
+        const std::wstring path = L"/search.json?q=" + enc(searchTitle + L" " + searchArtist);
+        if (!collectFrom(HttpGetEx(L"lrc.red", path.c_str(), true, ua.c_str()), false)) {
+            return outcome;
+        }
+    }
+    // 3) BiniLyrics-compatible endpoint. It redirects to the same lrc.red
+    // backend, so it is only a fallback shape, never a duplicate request.
+    if (candidates.empty()) {
+        const std::wstring path = L"/getLyrics?q=" + enc(searchTitle + L" " + searchArtist);
+        if (!collectFrom(HttpGetEx(L"lyrics-api.binimum.org", path.c_str(), true, ua.c_str()),
+                         false)) {
+            return outcome;
+        }
+    }
+
+    std::vector<LrcCandidate> usable;
+    for (LrcCandidate& cand : candidates) {
+        cand.durDiff = ProviderDurationDiff(cand.durationSec, durationSec);
+        if (!ProviderCandidateAcceptable(cand.title, cand.artist, cand.durDiff, searchTitle,
+                                         searchArtist, trustedMatch)) {
+            continue;
+        }
+        cand.score = ProviderCandidateScore(cand.title, cand.artist, cand.durDiff, searchTitle,
+                                            searchArtist);
+        if (cand.promisedQuality == 3 && cand.durDiff > 3) cand.promisedQuality = 2;
+        usable.push_back(std::move(cand));
+    }
+    std::sort(usable.begin(), usable.end(), [](const LrcCandidate& a, const LrcCandidate& b) {
+        if (a.promisedQuality != b.promisedQuality) {
+            return a.promisedQuality > b.promisedQuality;
+        }
+        if (a.score != b.score) return a.score > b.score;
+        const int da = a.durDiff < 0 ? 999 : a.durDiff;
+        const int db = b.durDiff < 0 ? 999 : b.durDiff;
+        return da < db;
+    });
+
+    int fetched = 0;
+    for (const LrcCandidate& cand : usable) {
+        if (fetched >= 3) break;
+        if (outcome.pick.found && cand.promisedQuality <= outcome.pick.quality) break;
+        ++fetched;
+        LyricsProviderOutcome one = FetchLrcCandidate(cand, config);
+        if (!one.definitive) {
+            outcome.definitive = false;  // same backend: do not hammer the rest
+            break;
+        }
+        MergeLyricsPick(&outcome.pick, std::move(one.pick));
+        if (outcome.pick.quality >= 3) break;
+    }
+    return outcome;
+}
+
+// ── Spicy Lyrics (bring your own approved key) ───────────────────────────────
+// No key is bundled and the provider is off by default. The key is sent only
+// to api.spicylyrics.org, redirects are refused so the Authorization header
+// can never be forwarded elsewhere, and no Origin header is added (native
+// clients need explicit no-Origin access or an appropriate approved key).
+struct SpicyCandidate {
+    std::string id;  // Spotify ID or ISRC, validated before path use
+    std::wstring title;
+    std::wstring artist;
+    double durationSec = -1.0;
+    std::string tier;
+    int score = 0;
+    int durDiff = -1;
+};
+
+void CollectSpicyCandidates(const SharedJson::Json& node, std::vector<SpicyCandidate>* out,
+                            int depth) {
+    if (depth > 8 || out->size() >= 64) return;
+    if (node.type == SharedJson::Json::Type::Array) {
+        for (const SharedJson::Json& item : node.arr) {
+            CollectSpicyCandidates(item, out, depth + 1);
+        }
+        return;
+    }
+    if (node.type != SharedJson::Json::Type::Object) return;
+
+    std::string id;
+    std::string isrc;
+    const std::string rawId = JsonStringAny(
+        node, {"spotifyId", "spotify_id", "spotifyID", "id", "trackId", "track_id"});
+    const std::string rawIsrc = JsonStringAny(node, {"isrc", "ISRC"});
+    if (IsValidSpotifyId(rawId)) {
+        id = rawId;
+    } else if (IsValidIsrc(rawId, &isrc) || IsValidIsrc(rawIsrc, &isrc)) {
+        id = isrc;
+    }
+    const std::wstring candTitle = CleanProviderText(
+        JsonStringAny(node, {"title", "name", "track_name", "trackName", "song_name"}), 300);
+    const std::string tier = LowerAsciiCopy(
+        JsonStringAny(node, {"tier", "matchTier", "match_tier", "match", "confidenceTier"}));
+    if (!id.empty() && (!candTitle.empty() || !tier.empty())) {
+        SpicyCandidate cand;
+        cand.id = id;
+        cand.title = candTitle;
+        cand.artist = JsonNameText(
+            JsonGetAny(node, {"artist", "artists", "artist_name", "artistName"}), 300);
+        cand.durationSec = ProviderDurationSec(node);
+        cand.tier = tier;
+        bool duplicate = false;
+        for (const SpicyCandidate& existing : *out) {
+            if (existing.id == cand.id) duplicate = true;
+        }
+        if (!duplicate) out->push_back(std::move(cand));
+    }
+
+    for (const auto& kv : node.obj) {
+        CollectSpicyCandidates(kv.second, out, depth + 1);
+    }
+}
+
+const SharedJson::Json* FindJsonObjectByKey(const SharedJson::Json& node,
+                                            std::initializer_list<const char*> keys,
+                                            int depth) {
+    if (depth > 8) return nullptr;
+    if (node.type == SharedJson::Json::Type::Array) {
+        for (const SharedJson::Json& item : node.arr) {
+            if (const SharedJson::Json* found = FindJsonObjectByKey(item, keys, depth + 1)) {
+                return found;
+            }
+        }
+        return nullptr;
+    }
+    if (node.type != SharedJson::Json::Type::Object) return nullptr;
+    if (const SharedJson::Json* direct = JsonGetAny(node, keys)) {
+        if (direct->type == SharedJson::Json::Type::Object) return direct;
+    }
+    for (const auto& kv : node.obj) {
+        if (const SharedJson::Json* found = FindJsonObjectByKey(kv.second, keys, depth + 1)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+double MaxSpicyTime(const SharedJson::Json& node, int depth) {
+    if (depth > 10) return 0.0;
+    double best = 0.0;
+    if (node.type == SharedJson::Json::Type::Array) {
+        for (const SharedJson::Json& item : node.arr) {
+            best = std::max(best, MaxSpicyTime(item, depth + 1));
+        }
+        return best;
+    }
+    if (node.type != SharedJson::Json::Type::Object) return 0.0;
+    best = std::max(best, JsonNumberAny(node, {"StartTime", "startTime", "EndTime", "endTime"},
+                                        0.0));
+    for (const auto& kv : node.obj) {
+        best = std::max(best, MaxSpicyTime(kv.second, depth + 1));
+    }
+    return best;
+}
+
+int64_t SpicyTimeMs(double value, double scaleToSec) {
+    if (!(value >= 0.0) || value > 1e12) return -1;
+    const int64_t ms = static_cast<int64_t>(std::llround(value * scaleToSec * 1000.0));
+    return ms >= 0 && ms <= 24LL * 3600 * 1000 ? ms : -1;
+}
+
+struct SpicyBuiltLine {
+    LyricsLine line;
+    int64_t endMs = -1;
+    bool hasText = false;
+};
+
+SpicyBuiltLine BuildSpicySyllableLine(const SharedJson::Json& syllables, double scaleToSec) {
+    SpicyBuiltLine built;
+    if (syllables.type != SharedJson::Json::Type::Array) return built;
+    bool wordsOk = true;
+    int64_t prevStart = -1;
+    for (const SharedJson::Json& syl : syllables.arr) {
+        if (syl.type != SharedJson::Json::Type::Object) continue;
+        std::wstring text = CleanProviderText(
+            JsonStringAny(syl, {"Text", "text", "Syllable", "syllable"}), 200);
+        if (text.empty()) continue;
+        const int64_t startMs = SpicyTimeMs(
+            JsonNumberAny(syl, {"StartTime", "startTime", "start", "Start"}, -1.0), scaleToSec);
+        const int64_t endMs = SpicyTimeMs(
+            JsonNumberAny(syl, {"EndTime", "endTime", "end", "End"}, -1.0), scaleToSec);
+        if (endMs > built.endMs) built.endMs = endMs;
+
+        const bool partOfWord = JsonBoolAny(
+            syl, {"IsPartOfWord", "isPartOfWord", "partOfWord", "PartOfWord"});
+        bool startsAlnum = false;
+        for (wchar_t c : text) {
+            if (iswalnum(c)) {
+                startsAlnum = true;
+                break;
+            }
+        }
+        if (!built.line.text.empty() && built.line.text.back() != L' ' &&
+            built.line.text.back() != L'(' && startsAlnum && !partOfWord) {
+            built.line.text.push_back(L' ');
+        }
+        const uint32_t charStart = static_cast<uint32_t>(built.line.text.size());
+        built.line.text += text;
+        if (built.line.text.size() > 2000) {
+            built.line.text.resize(2000);
+            wordsOk = false;
+            break;
+        }
+        if (startMs < 0 || startMs < prevStart || built.line.words.size() >= 300) {
+            wordsOk = false;
+        } else {
+            LyricsWord word;
+            word.charStart = charStart;
+            word.startMs = startMs;
+            built.line.words.push_back(word);
+            prevStart = startMs;
+        }
+        if (built.line.timeMs < 0 && startMs >= 0) built.line.timeMs = startMs;
+    }
+    built.hasText = !TrimLyricsText(built.line.text).empty();
+    if (!wordsOk) built.line.words.clear();
+    if (!built.line.words.empty()) built.line.words.front().charStart = 0;
+    return built;
+}
+
+void AppendSpicyBackground(const SharedJson::Json* node, double scaleToSec, int64_t leadTimeMs,
+                           std::vector<LyricsLine>* lines) {
+    if (!node || lines->size() >= 5000) return;
+    auto appendBuilt = [&](SpicyBuiltLine built) {
+        if (!built.hasText) return;
+        LyricsLine bg;
+        bg.timeMs = built.line.timeMs >= 0 ? built.line.timeMs : leadTimeMs;
+        bg.endMs = built.endMs > bg.timeMs ? built.endMs : -1;
+        bg.text = L"(" + TrimLyricsText(built.line.text) + L")";
+        for (LyricsWord word : built.line.words) {
+            word.charStart += 1;  // the opening parenthesis
+            if (word.charStart <= bg.text.size()) bg.words.push_back(word);
+        }
+        if (bg.timeMs >= 0) lines->push_back(std::move(bg));
+    };
+
+    if (node->type == SharedJson::Json::Type::Object) {
+        if (const SharedJson::Json* syllables = JsonGetAny(*node, {"Syllables", "syllables"})) {
+            appendBuilt(BuildSpicySyllableLine(*syllables, scaleToSec));
+            return;
+        }
+        const std::wstring text = CleanProviderText(
+            JsonStringAny(*node, {"Text", "text"}), 1000);
+        if (!text.empty()) {
+            SpicyBuiltLine built;
+            built.hasText = true;
+            built.line.text = text;
+            built.line.timeMs = SpicyTimeMs(
+                JsonNumberAny(*node, {"StartTime", "startTime"}, -1.0), scaleToSec);
+            built.endMs = SpicyTimeMs(
+                JsonNumberAny(*node, {"EndTime", "endTime"}, -1.0), scaleToSec);
+            appendBuilt(std::move(built));
+        }
+        return;
+    }
+    if (node->type != SharedJson::Json::Type::Array || node->arr.empty()) return;
+    const SharedJson::Json& first = node->arr.front();
+    const bool syllableArray =
+        first.type == SharedJson::Json::Type::Object &&
+        !JsonStringAny(first, {"Text", "text"}).empty() &&
+        JsonGetAny(first, {"StartTime", "startTime"}) != nullptr &&
+        JsonGetAny(first, {"Syllables", "syllables"}) == nullptr;
+    if (syllableArray) {
+        appendBuilt(BuildSpicySyllableLine(*node, scaleToSec));
+        return;
+    }
+    for (const SharedJson::Json& item : node->arr) {
+        AppendSpicyBackground(&item, scaleToSec, leadTimeMs, lines);
+    }
+}
+
+LyricsProviderOutcome FetchLyricsFromSpicy(const LyricsProviderConfig& config,
+                                           const std::wstring& title,
+                                           const std::wstring& artist,
+                                           const std::wstring& album, int durationSec) {
+    LyricsProviderOutcome outcome;
+    if (config.spicyApiKey.empty()) return outcome;
+    for (wchar_t c : config.spicyApiKey) {
+        if (c <= 0x20 || c == 0x7F) return outcome;  // never build a malformed header
+    }
+    const std::wstring cleanTitle = CleanLyricsTitle(title);
+    const std::wstring mainArtist = PrimaryLyricsArtist(artist);
+    const std::wstring searchTitle = cleanTitle.empty() ? title : cleanTitle;
+    const std::wstring searchArtist = mainArtist.empty() ? artist : mainArtist;
+    const std::wstring ua = ProviderUserAgent(config);
+    const std::wstring headers = L"Authorization: Bearer " + config.spicyApiKey +
+                                 L"\r\nAccept: application/json\r\n";
+    auto enc = [](const std::wstring& s) { return AsciiToWide(UrlEncodeComponent(s)); };
+
+    // 1) Search. Only an exact tier is auto-picked freely; a likely tier (or a
+    // missing tier) must also match title, artist and duration strongly.
+    std::wstring searchPath = L"/v1/tracks/search?title=" + enc(searchTitle) +
+                              L"&artist=" + enc(searchArtist);
+    if (!album.empty()) searchPath += L"&album=" + enc(album);
+    if (durationSec > 0) searchPath += L"&duration=" + std::to_wstring(durationSec);
+    const HttpResult search = HttpGetEx(L"api.spicylyrics.org", searchPath.c_str(), true,
+                                        ua.c_str(), false, headers.c_str());
+    if (IsTransientHttp(search)) {
+        outcome.definitive = false;
+        return outcome;
+    }
+    if (search.status != 200) return outcome;  // 401/403/404: definitive for this key/config
+
+    SharedJson::Json searchRoot;
+    if (!ParseProviderJson(search.body, &searchRoot)) {
+        outcome.definitive = false;
+        return outcome;
+    }
+    std::vector<SpicyCandidate> candidates;
+    CollectSpicyCandidates(searchRoot, &candidates, 0);
+
+    const SpicyCandidate* chosen = nullptr;
+    int chosenRank = -1;
+    for (SpicyCandidate& cand : candidates) {
+        cand.durDiff = ProviderDurationDiff(cand.durationSec, durationSec);
+        if (!ProviderCandidateAcceptable(cand.title, cand.artist, cand.durDiff, searchTitle,
+                                         searchArtist, false)) {
+            continue;
+        }
+        cand.score = ProviderCandidateScore(cand.title, cand.artist, cand.durDiff, searchTitle,
+                                            searchArtist);
+        const bool exactTier = cand.tier.find("exact") != std::string::npos;
+        const bool likelyTier = cand.tier.find("likely") != std::string::npos;
+        const bool strong = NormalizeLyricsMatch(cand.title) ==
+                                NormalizeLyricsMatch(searchTitle) &&
+                            (searchArtist.empty() ||
+                             LyricsTextMatch(cand.artist, searchArtist) >= 1) &&
+                            cand.durDiff >= 0 && cand.durDiff <= 3;
+        int rank = -1;
+        if (exactTier) {
+            rank = 2000 + cand.score;
+        } else if ((likelyTier || cand.tier.empty()) && strong) {
+            rank = 1000 + cand.score;
+        }
+        if (rank > chosenRank) {
+            chosenRank = rank;
+            chosen = &cand;
+        }
+    }
+    if (!chosen) return outcome;
+    const std::string chosenId = chosen->id;
+    const int chosenScore = chosen->score;
+
+    // 2) Lyrics for the validated Spotify ID / ISRC.
+    const std::wstring lyricsPath = L"/v1/lyrics/" + enc(AsciiToWide(chosenId));
+    const HttpResult lyrics = HttpGetEx(L"api.spicylyrics.org", lyricsPath.c_str(), true,
+                                        ua.c_str(), false, headers.c_str());
+    if (IsTransientHttp(lyrics)) {
+        outcome.definitive = false;
+        return outcome;
+    }
+    if (lyrics.status != 200) return outcome;
+
+    SharedJson::Json root;
+    if (!ParseProviderJson(lyrics.body, &root)) {
+        outcome.definitive = false;
+        return outcome;
+    }
+    const SharedJson::Json* body = FindJsonObjectByKey(root, {"Body", "body"}, 0);
+    if (!body && root.type == SharedJson::Json::Type::Object &&
+        JsonGetAny(root, {"Type", "type", "Content", "content", "Lines", "lines"})) {
+        body = &root;
+    }
+    if (!body) return outcome;
+
+    const std::string type = LowerAsciiCopy(JsonStringAny(*body, {"Type", "type"}));
+    const std::string source = LowerAsciiCopy(JsonStringAny(*body, {"source", "Source"}));
+    const SharedJson::Json* content = JsonGetAny(*body, {"Content", "content"});
+    const SharedJson::Json* staticLines = JsonGetAny(*body, {"Lines", "lines"});
+
+    const double maxTime = MaxSpicyTime(*body, 0);
+    const double scaleToSec =
+        ((durationSec > 0 && maxTime > durationSec * 3.0 && maxTime > 1000.0) ||
+         maxTime > 7200.0)
+            ? 0.001
+            : 1.0;
+
+    std::vector<LyricsLine> lines;
+    bool synced = false;
+    if (type != "static" && content &&
+        content->type == SharedJson::Json::Type::Array) {
+        for (const SharedJson::Json& item : content->arr) {
+            if (lines.size() >= 5000) break;
+            if (item.type != SharedJson::Json::Type::Object) continue;
+            const SharedJson::Json* lead = JsonGetAny(item, {"Lead", "lead"});
+            const SharedJson::Json& leadObj =
+                lead && lead->type == SharedJson::Json::Type::Object ? *lead : item;
+            const SharedJson::Json* syllables =
+                JsonGetAny(leadObj, {"Syllables", "syllables"});
+
+            LyricsLine line;
+            int64_t endMs = -1;
+            if (type == "syllable" || syllables) {
+                if (syllables) {
+                    SpicyBuiltLine built = BuildSpicySyllableLine(*syllables, scaleToSec);
+                    line = std::move(built.line);
+                    endMs = built.endMs;
+                }
+                if (line.text.empty()) {
+                    line.text = CleanProviderText(
+                        JsonStringAny(leadObj, {"Text", "text"}), 2000);
+                }
+            } else {
+                line.text = CleanProviderText(
+                    JsonStringAny(item, {"Text", "text"}).empty()
+                        ? JsonStringAny(leadObj, {"Text", "text"})
+                        : JsonStringAny(item, {"Text", "text"}),
+                    2000);
+            }
+            const int64_t itemStart = SpicyTimeMs(
+                JsonNumberAny(item, {"StartTime", "startTime"}, -1.0), scaleToSec);
+            const int64_t leadStart = SpicyTimeMs(
+                JsonNumberAny(leadObj, {"StartTime", "startTime"}, -1.0), scaleToSec);
+            if (line.timeMs < 0) line.timeMs = leadStart >= 0 ? leadStart : itemStart;
+            const int64_t itemEnd = SpicyTimeMs(
+                JsonNumberAny(item, {"EndTime", "endTime"}, -1.0), scaleToSec);
+            const int64_t leadEnd = SpicyTimeMs(
+                JsonNumberAny(leadObj, {"EndTime", "endTime"}, -1.0), scaleToSec);
+            endMs = std::max(endMs, std::max(leadEnd, itemEnd));
+            line.endMs = endMs > line.timeMs ? endMs : -1;
+            if (line.text.empty() || line.timeMs < 0) continue;
+            const int64_t leadTimeMs = line.timeMs;
+            lines.push_back(std::move(line));
+            synced = true;
+
+            // Background vocals become their own parenthesised timed line so
+            // lead timing and char offsets stay untouched.
+            AppendSpicyBackground(
+                JsonGetAny(item, {"Background", "background", "BackgroundVocals",
+                                  "backgroundVocals", "BackingVocals", "backingVocals"}),
+                scaleToSec, leadTimeMs, &lines);
+        }
+        std::stable_sort(lines.begin(), lines.end(),
+                         [](const LyricsLine& a, const LyricsLine& b) {
+                             return a.timeMs < b.timeMs;
+                         });
+    }
+    if (lines.empty() && staticLines &&
+        staticLines->type == SharedJson::Json::Type::Array) {
+        for (const SharedJson::Json& item : staticLines->arr) {
+            if (lines.size() >= 5000) break;
+            std::wstring text;
+            if (item.type == SharedJson::Json::Type::String) {
+                text = CleanProviderText(item.str, 2000);
+            } else if (item.type == SharedJson::Json::Type::Object) {
+                text = CleanProviderText(JsonStringAny(item, {"Text", "text"}), 2000);
+            }
+            if (text.empty()) continue;
+            LyricsLine line;
+            line.timeMs = -1;
+            line.text = std::move(text);
+            lines.push_back(std::move(line));
+        }
+        synced = false;
+    }
+    if (lines.empty() && content &&
+        content->type == SharedJson::Json::Type::Array) {
+        // Static lyrics sometimes arrive as Content items instead of Lines.
+        for (const SharedJson::Json& item : content->arr) {
+            if (lines.size() >= 5000) break;
+            if (item.type != SharedJson::Json::Type::Object) continue;
+            const SharedJson::Json* lead = JsonGetAny(item, {"Lead", "lead"});
+            std::wstring text = CleanProviderText(
+                JsonStringAny(item, {"Text", "text"}), 2000);
+            if (text.empty() && lead &&
+                lead->type == SharedJson::Json::Type::Object) {
+                text = CleanProviderText(JsonStringAny(*lead, {"Text", "text"}), 2000);
+            }
+            if (text.empty()) continue;
+            LyricsLine line;
+            line.timeMs = -1;
+            line.text = std::move(text);
+            lines.push_back(std::move(line));
+        }
+        synced = false;
+    }
+    if (lines.empty()) return outcome;
+
+    // Attribution is mandatory with Spicy lyrics: provider always, plus the
+    // community uploader/maker when the source is spicy_lyrics.
+    std::wstring attribution = L"Lyrics: Spicy Lyrics";
+    std::wstring attributionUrl = L"https://spicylyrics.org";
+    if (source == "apple_music") {
+        attribution += L" \u00b7 Source: Apple Music";
+    } else if (source == "spotify") {
+        attribution += L" \u00b7 Source: Spotify";
+    }
+    if (const SharedJson::Json* upload = FindJsonObjectByKey(
+            root, {"UploadAttribution", "uploadAttribution", "attribution"}, 0)) {
+        auto person = [&](std::initializer_list<const char*> keys) {
+            const SharedJson::Json* node = JsonGetAny(*upload, keys);
+            std::wstring name;
+            std::wstring url;
+            if (node && node->type == SharedJson::Json::Type::Object) {
+                name = CleanProviderText(
+                    JsonStringAny(*node, {"username", "Username", "name", "Name"}), 120);
+                url = SharedJson::FromUtf8(
+                    JsonStringAny(*node, {"url", "Url", "URL", "profileUrl", "profile_url"}));
+            } else if (node && node->type == SharedJson::Json::Type::String) {
+                name = CleanProviderText(node->str, 120);
+            }
+            return std::pair<std::wstring, std::wstring>(name, url);
+        };
+        const auto uploader = person({"Uploader", "uploader"});
+        const auto maker = person({"Maker", "maker"});
+        if (source == "spicy_lyrics" || !uploader.first.empty() || !maker.first.empty()) {
+            if (!uploader.first.empty()) attribution += L" \u00b7 uploaded by " + uploader.first;
+            if (!maker.first.empty()) attribution += L" \u00b7 made by " + maker.first;
+        }
+        // Only spicylyrics.org links may be opened; anything else falls back
+        // to the provider home page.
+        const std::wstring candidateUrl =
+            IsSafeLyricsAttributionUrl(maker.second) &&
+                    ToLowerCopy(maker.second).find(L"spicylyrics.org") != std::wstring::npos
+                ? maker.second
+                : uploader.second;
+        if (IsSafeLyricsAttributionUrl(candidateUrl) &&
+            ToLowerCopy(candidateUrl).find(L"spicylyrics.org") != std::wstring::npos) {
+            attributionUrl = candidateUrl;
+        }
+    }
+
+    const bool wordSynced = LyricsLinesHaveWords(lines);
+    LyricsPick& pick = outcome.pick;
+    pick.found = true;
+    pick.synced = synced;
+    pick.wordSynced = wordSynced;
+    pick.quality = wordSynced ? 3 : (synced ? 1 : 0);
+    pick.score = chosenScore;
+    pick.provider = L"Spicy Lyrics";
+    pick.attributionText = std::move(attribution);
+    pick.attributionUrl = std::move(attributionUrl);
+    pick.ttlSec = LyricsCache::kSpicyTtlSec;  // at most 30 days, memory and disk
+    pick.lines = std::move(lines);
+    return outcome;
+}
+
+bool FetchLyricsFromProviders(const LyricsProviderConfig& config, const std::wstring& title,
+                              const std::wstring& artist, const std::wstring& album,
+                              int durationSec, LyricsPick* pick, bool* definitive) {
+    *pick = LyricsPick{};
+    *definitive = true;
+    auto consider = [&](LyricsProviderOutcome outcome) {
+        if (!outcome.definitive) *definitive = false;
+        MergeLyricsPick(pick, std::move(outcome.pick));
+    };
+
+    if (config.spicy && !config.spicyApiKey.empty()) {
+        consider(FetchLyricsFromSpicy(config, title, artist, album, durationSec));
+        if (pick->quality >= 3) return true;
+    }
+    if (config.lrcRed) {
+        consider(FetchLyricsFromLrcRed(config, title, artist, album, durationSec));
+        if (pick->quality >= 3) return true;
+    }
+    if (config.lrclib) {
+        LyricsPick lrclibPick;
+        bool lrclibDefinitive = true;
+        FetchLyricsFromLrclib(title, artist, album, durationSec, &lrclibPick,
+                              &lrclibDefinitive);
+        LyricsProviderOutcome outcome;
+        outcome.pick = std::move(lrclibPick);
+        outcome.definitive = lrclibDefinitive;
+        consider(std::move(outcome));
+    }
     return pick->found;
 }
 
@@ -17861,6 +19063,8 @@ DWORD WINAPI LyricsThreadProc(void*) {
 
     std::wstring lastTitle;
     std::wstring lastArtist;
+    std::wstring lastProviderChangeSignature;
+    bool forceProviderRefetch = false;
     double retryAtSec = 0.0;
     int failCount = 0;
 
@@ -17868,12 +19072,31 @@ DWORD WINAPI LyricsThreadProc(void*) {
         bool lyricsEnabled = true;
         bool diskCacheOn = false;
         uint64_t diskCapBytes = 0;
+        LyricsProviderConfig providerConfig;
         {
             std::lock_guard lock(g_settingsMutex);
             lyricsEnabled = (g_settings.lyrics || g_settings.collapsedLyrics ||
                              g_settings.mediaTabLyrics) && g_settings.media;
             diskCacheOn = g_settings.lyricsCache && g_settings.lyricsCacheMaxMB > 0;
             diskCapBytes = static_cast<uint64_t>(std::max(0, g_settings.lyricsCacheMaxMB)) * 1024ull * 1024ull;
+            providerConfig.spicy = g_settings.lyricsProviderSpicy;
+            providerConfig.lrcRed = g_settings.lyricsProviderLrcRed;
+            providerConfig.lrclib = g_settings.lyricsProviderLrclib;
+            providerConfig.spicyApiKey = g_settings.spicyLyricsApiKey;
+            providerConfig.contactEmail = g_settings.lyricsProviderContactEmail;
+        }
+        {
+            // Enabling a provider or changing the Spicy key refetches the
+            // current track once, bypassing any older configuration's cache.
+            const std::wstring signature = providerConfig.ChangeSignature();
+            if (lastProviderChangeSignature.empty()) {
+                lastProviderChangeSignature = signature;
+            } else if (signature != lastProviderChangeSignature) {
+                lastProviderChangeSignature = signature;
+                forceProviderRefetch = true;
+                retryAtSec = 0.0;
+                failCount = 0;
+            }
         }
         LyricsCache::IterationGuard cacheGuard(diskCacheOn, diskCapBytes);
         const bool lyricsViewVisible =
@@ -17910,13 +19133,13 @@ DWORD WINAPI LyricsThreadProc(void*) {
         }
 
         const bool sameTrack = (title == lastTitle && artist == lastArtist);
-        if (sameTrack) {
+        if (sameTrack && !forceProviderRefetch) {
             // Already handled. Only continue if a failed fetch is due for a retry.
             if (retryAtSec <= 0.0 || NowSeconds() < retryAtSec) {
                 WaitForSingleObject(g_stopEvent, 1000);
                 continue;
             }
-        } else {
+        } else if (!sameTrack) {
             failCount = 0;
             // Title / artist / duration don't always update together. Let them settle.
             if (WaitForSingleObject(g_stopEvent, 1500) != WAIT_TIMEOUT) break;
@@ -17927,8 +19150,11 @@ DWORD WINAPI LyricsThreadProc(void*) {
         lastTitle = title;
         lastArtist = artist;
 
-        const LyricsCache::Keys cacheKeys = LyricsCache::BuildKeys(title, artist, album, endTicks);
-        {
+        const bool bypassCache = forceProviderRefetch;
+        forceProviderRefetch = false;
+        const LyricsCache::Keys cacheKeys = LyricsCache::BuildKeys(
+            title, artist, album, endTicks, providerConfig.CacheSignature());
+        if (!bypassCache) {
             LyricsSnapshot cached;
             if (LyricsCache::Lookup(cacheKeys, diskCacheOn, title, artist, &cached)) {
                 Wh_Log(L"Lyrics: cache hit for %s - %s", artist.c_str(), title.c_str());
@@ -17953,7 +19179,8 @@ DWORD WINAPI LyricsThreadProc(void*) {
 
         LyricsPick pick;
         bool definitive = true;
-        FetchLyricsFromLrclib(title, artist, album, durationSec, &pick, &definitive);
+        FetchLyricsFromProviders(providerConfig, title, artist, album, durationSec, &pick,
+                                 &definitive);
 
         LyricsSnapshot snap;
         snap.matchedTitle = title;
@@ -17962,11 +19189,33 @@ DWORD WINAPI LyricsThreadProc(void*) {
         if (pick.found) {
             snap.hasData = true;
             snap.synced = pick.synced;
+            snap.provider = pick.provider;
+            snap.attributionText = pick.attributionText;
+            snap.attributionUrl = pick.attributionUrl;
+            snap.wordSynced = pick.wordSynced;
+            snap.quality = pick.quality;
+            snap.ttlSec = pick.ttlSec;
             snap.lines = LyricsLines(std::move(pick.lines));
-            failCount = 0;
-            LyricsCache::Store(cacheKeys, LyricsCache::Status::Found, snap, diskCacheOn);
+            if (definitive) {
+                failCount = 0;
+                LyricsCache::Store(cacheKeys, LyricsCache::Status::Found, snap, diskCacheOn);
+            } else {
+                // A fallback (or even word timing from a later provider) while
+                // an earlier provider failed transiently: show it, but do not
+                // cache it as final. Retry a few times with backoff so a
+                // recovered provider can still win; after that, keep showing
+                // it for this play and refetch next time.
+                ++failCount;
+                static const double kBackoff[] = {4.0, 10.0, 30.0};
+                if (failCount < 3) {
+                    retryAtSec = NowSeconds() + kBackoff[failCount - 1];
+                }
+                Wh_Log(L"Lyrics: %s fallback for %s - %s (quality %d, provider failure #%d).",
+                       snap.provider.c_str(), artist.c_str(), title.c_str(), snap.quality,
+                       failCount);
+            }
         } else if (definitive) {
-            snap.notFound = true;   // LRCLIB really has nothing for this track
+            snap.notFound = true;   // every enabled provider really has nothing
             failCount = 0;
             Wh_Log(L"Lyrics: genuinely no lyrics for %s - %s", artist.c_str(), title.c_str());
         } else {
@@ -22139,6 +23388,7 @@ ClockReaction g_clockReaction;
 
 // Lyrics sync submenu: +0 header (disabled), +1..+3 earlier 10/50/250, +4..+6 later 10/50/250, +7 reset.
 static constexpr UINT kLyricsSyncMenuIdBase = 60;
+static constexpr UINT kLyricsAttributionMenuId = 45;  // open provider attribution link
 
 // Identified song submenu: +0 Shazam, +1 Spotify, +2 YouTube Music, +3 YouTube, +4 copy.
 static constexpr UINT kSongIdMenuIdBase = 80;
@@ -22297,6 +23547,7 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
     AppendMenuW(menu, MF_POPUP | (CurrentSettings()->timerEnabled ? 0 : (MF_GRAYED | MF_DISABLED)),
                 reinterpret_cast<UINT_PTR>(timerMenu), Loc(L"Focus Timer"));
 
+    std::wstring lyricsAttributionUrl;
     std::vector<MediaSourceMenuItem> mediaSourceItems;
     {
         HMENU sourceMenu = CreatePopupMenu();
@@ -22396,6 +23647,29 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
             AppendMenuW(lyricsSyncMenu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(lyricsSyncMenu, MF_STRING, kLyricsSyncMenuIdBase + 7, L"Reset this profile");
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(lyricsSyncMenu), L"Lyrics sync");
+        }
+        {
+            std::wstring attributionText;
+            {
+                std::lock_guard lock(g_stateMutex);
+                if (g_state.lyrics.hasData) {
+                    attributionText = g_state.lyrics.attributionText;
+                    lyricsAttributionUrl = g_state.lyrics.attributionUrl;
+                }
+            }
+            if (!attributionText.empty()) {
+                std::wstring label = L"Open " + attributionText;
+                if (label.size() > 72) label = label.substr(0, 72) + L"\u2026";
+                std::wstring escaped;
+                for (wchar_t c : label) {
+                    escaped.push_back(c);
+                    if (c == L'&') escaped.push_back(L'&');  // menu accelerator escape
+                }
+                const bool canOpen = IsSafeLyricsAttributionUrl(lyricsAttributionUrl);
+                AppendMenuW(menu,
+                            MF_STRING | (canOpen ? 0 : (MF_GRAYED | MF_DISABLED)),
+                            kLyricsAttributionMenuId, escaped.c_str());
+            }
         }
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -22681,6 +23955,12 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         }
         case kLyricsSyncMenuIdBase + 7:
             ResetLyricsNudge();
+            break;
+        case kLyricsAttributionMenuId:
+            if (IsSafeLyricsAttributionUrl(lyricsAttributionUrl)) {
+                ShellExecuteW(nullptr, L"open", lyricsAttributionUrl.c_str(), nullptr, nullptr,
+                              SW_SHOWNORMAL);
+            }
             break;
         case 43:
             // Only sets a flag: the lyrics thread does the deletion (never the render thread)
@@ -26899,6 +28179,31 @@ class Renderer {
         }
     }
 
+    // Small muted provider credit shown wherever lyrics are shown. The full
+    // text (provider plus any uploader/maker) is ellipsised to the rect; the
+    // right-click menu carries the same credit as an openable link.
+    void DrawLyricsAttribution(const std::wstring& text, D2D1_RECT_F rect, float alpha,
+                               DWRITE_TEXT_ALIGNMENT alignment) {
+        if (text.empty() || !smallTextFormat_ || alpha <= 0.01f) return;
+        const float width = rect.right - rect.left;
+        const float height = rect.bottom - rect.top;
+        if (width < 24.0f || height < 8.0f) return;
+        DWRITE_TEXT_METRICS tm{};
+        auto layout = MakeLineLayout(text, smallTextFormat_.Get(), width, &tm, true);
+        if (!layout) return;
+        float x = rect.left;
+        if (alignment == DWRITE_TEXT_ALIGNMENT_CENTER) {
+            x = rect.left + std::max(0.0f, (width - tm.width) * 0.5f);
+        } else if (alignment == DWRITE_TEXT_ALIGNMENT_TRAILING) {
+            x = rect.right - std::min(width, tm.width);
+        }
+        const float y = rect.top + std::max(0.0f, (height - tm.height) * 0.5f);
+        mutedBrush_->SetOpacity(alpha);
+        target_->DrawTextLayout(D2D1::Point2F(x, y), layout.Get(), mutedBrush_.Get(),
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        mutedBrush_->SetOpacity(0.75f);
+    }
+
     void DrawLyricsDashboard(const SharedState& state, D2D1_RECT_F rect, const Settings& settings,
                              float scale) {
         const double now = NowSeconds();
@@ -26975,7 +28280,7 @@ class Renderer {
         }
 
         const D2D1_RECT_F bodyRect = D2D1::RectF(rect.left + 24.0f * scale, rect.top + 44.0f * scale,
-                                                 rect.right - 24.0f * scale, rect.bottom - 14.0f * scale);
+                                                 rect.right - 24.0f * scale, rect.bottom - 30.0f * scale);
 
         if (textFormat_) {
             textFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -27151,7 +28456,10 @@ class Renderer {
                         }
                     }
 
-                    if (settings.karaokeLyrics) {
+                    // Local patch: never estimate a karaoke wipe from line timing alone.
+                    // Without real per-word timing, karaokeProgress stays -1 and the
+                    // whole active line is drawn lit below.
+                    if (settings.karaokeLyrics && !state.lyrics.lines[idx].words.empty()) {
                         const int64_t lineStartMs = state.lyrics.lines[idx].timeMs;
                         int64_t lineEndMs = lineStartMs + 4000;  // fallback for the last line
                         if (idx + 1 < static_cast<int>(state.lyrics.lines.size())) {
@@ -27344,6 +28652,12 @@ class Renderer {
             }
             textBrush_->SetOpacity(0.96f);
         }
+
+        DrawLyricsAttribution(
+            state.lyrics.attributionText,
+            D2D1::RectF(rect.left + 24.0f * scale, rect.bottom - 28.0f * scale,
+                        rect.right - 24.0f * scale, rect.bottom - 10.0f * scale),
+            0.55f, DWRITE_TEXT_ALIGNMENT_LEADING);
     }
 
 
@@ -29195,7 +30509,9 @@ class Renderer {
 
                 target_->SetTransform(D2D1::Matrix3x2F::Scale(s, s, D2D1::Point2F(cx, yc)) * oldTransform);
 
-                if (settings.karaokeLyrics && i == idx && idx >= 0) {
+                // Local patch: immersive karaoke also requires real per-word timing.
+                // Line-timed lyrics fall through to the whole-line highlight below.
+                if (settings.karaokeLyrics && i == idx && idx >= 0 && !lines[i].words.empty()) {
                     // Dim base, then a soft-edged bright wipe following the song.
                     mutedBrush_->SetOpacity(alpha * (0.62f + 0.38f * (1.0f - focus)));
                     target_->DrawTextLayout(origin, L.layout.Get(), mutedBrush_.Get(),
@@ -29208,11 +30524,13 @@ class Renderer {
                     } else if (state.media.endTicks > 0) {
                         endMs = state.media.endTicks / 10000;
                     }
-                    const int64_t span = endMs - startMs;
-                    const float p = span > 0
-                        ? Clamp(static_cast<float>(posMs - startMs) / static_cast<float>(span), 0.0f, 1.0f)
-                        : 1.0f;
-                    const float wipeX = origin.x - 8.0f + (L.width + 16.0f) * p;
+                    // Use the real word starts instead of spreading the wipe
+                    // linearly across the whole line.
+                    const double litChars = KaraokeTiming::LitChars(
+                        lines[i], endMs, KaraokePace(state), posMs);
+                    const float wipeX = origin.x + KaraokeTiming::LitCharsToX(
+                        L.layout.Get(), litChars,
+                        static_cast<UINT32>(lines[i].text.size()), L.width);
                     if (focus > 0.01f) {
                         if (ID2D1LinearGradientBrush* wipe = UseLinearGradient(
                                 immKaraokeGrad_, wipeStops, 2,
@@ -29239,6 +30557,13 @@ class Renderer {
         }
 
         target_->PopAxisAlignedClip();
+        if (state.lyrics.hasData) {
+            DrawLyricsAttribution(
+                state.lyrics.attributionText,
+                D2D1::RectF(rect.left + 18.0f, rect.top + 37.0f, rect.right - 18.0f,
+                            rect.top + 51.0f),
+                0.55f, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
         if (fadeLayer) {
             target_->PopLayer();
         }
@@ -29469,6 +30794,11 @@ class Renderer {
             }
 
             target_->PopAxisAlignedClip();
+            DrawLyricsAttribution(
+                state.lyrics.attributionText,
+                D2D1::RectF(textLeft, area.bottom - 16.0f, area.right - 12.0f,
+                            area.bottom - 2.0f),
+                0.55f, DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
         if (fadeLayer) {
@@ -29612,7 +30942,8 @@ class Renderer {
         const float inv = 1.0f - t;
         const float e = 1.0f - inv * inv * inv;
 
-        const float cy = (area.top + area.bottom) * 0.5f;
+        const bool showAttribution = lyricsUsable && !state.lyrics.attributionText.empty();
+        const float cy = (area.top + area.bottom) * 0.5f - (showAttribution ? 5.0f : 0.0f);
         target_->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
         // Outgoing line: rises and fades a bit faster than the new one arrives.
@@ -29639,8 +30970,10 @@ class Renderer {
 
             // Karaoke: where the sung part ends, in layout coordinates (-1 = no wipe).
             float wipeLocal = -1.0f;
+            // Local patch: collapsed-pill karaoke requires real per-word timing.
+            // Otherwise wipeLocal stays -1 and the whole line is drawn lit.
             if (karaoke && !c.isTitle && showIdx >= 0 && !lines[showIdx].text.empty() &&
-                c.text == lines[showIdx].text) {
+                !lines[showIdx].words.empty() && c.text == lines[showIdx].text) {
                 const int64_t startMs = lines[showIdx].timeMs;
                 int64_t endMs = startMs + 4000;
                 if (showIdx + 1 < static_cast<int>(lines.size())) {
@@ -29705,6 +31038,13 @@ class Renderer {
                 target_->DrawTextLayout(D2D1::Point2F(x + titleCycle, y), c.layout.Get(),
                                         textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
+        }
+
+        if (showAttribution) {
+            DrawLyricsAttribution(
+                state.lyrics.attributionText,
+                D2D1::RectF(area.left, area.bottom - 13.0f, area.right, area.bottom + 1.0f),
+                alpha * 0.52f, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
 
         target_->PopAxisAlignedClip();
