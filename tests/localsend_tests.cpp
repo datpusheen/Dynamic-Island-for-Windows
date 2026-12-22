@@ -3345,6 +3345,482 @@ bool TestSchannelClientLoopbackAndPinning() {
     return ok;
 }
 
+bool TestSchannelClientHandlesServerCertificateRequest() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    const uint16_t port = FindUnusedPortRange(46500, 8);
+    std::wstring certDir = MakeTempDir(L"sch_mcert");
+    if (port == 0 || certDir.empty()) {
+        RemoveDirRecursive(certDir);
+        WSACleanup();
+        return false;
+    }
+
+    auto checkImpl = [&]() -> bool {
+        LocalSendCore::CertIdentity cert;
+        CHECK(cert.Initialize(certDir, true) && cert.CertContext() != nullptr);
+        const std::string expectedLower = LocalSendCore::detail::ToLowerAscii(cert.Fingerprint());
+
+        SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(listenSock != INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(port);
+        BOOL reuse = TRUE;
+        setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        if (bind(listenSock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            listen(listenSock, 1) != 0) {
+            closesocket(listenSock);
+            return false;
+        }
+
+        std::atomic<bool> serverOk{false};
+        std::thread serverThread([&]() {
+            SOCKET client = accept(listenSock, nullptr, nullptr);
+            if (client == INVALID_SOCKET) return;
+            u_long nb = 1;
+            ioctlsocket(client, FIONBIO, &nb);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+
+            PCCERT_CONTEXT certs[1] = {cert.CertContext()};
+            SCHANNEL_CRED cred{};
+            cred.dwVersion = SCHANNEL_CRED_VERSION;
+            cred.cCreds = 1;
+            cred.paCred = certs;
+            cred.dwFlags = SCH_CRED_NO_SYSTEM_MAPPER;
+
+            CredHandle hCred{};
+            TimeStamp expiry{};
+            if (AcquireCredentialsHandleW(nullptr, const_cast<LPWSTR>(UNISP_NAME_W),
+                                          SECPKG_CRED_INBOUND, nullptr, &cred,
+                                          nullptr, nullptr, &hCred, &expiry) != SEC_E_OK) {
+                closesocket(client);
+                return;
+            }
+
+            CtxtHandle hCtx{};
+            bool haveCtx = false;
+            std::vector<uint8_t> encBuf;
+            uint8_t tmp[16384];
+            const ULONG ascFlags = ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT |
+                                   ASC_REQ_CONFIDENTIALITY | ASC_REQ_EXTENDED_ERROR |
+                                   ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM |
+                                   ASC_REQ_MUTUAL_AUTH;
+
+            bool hsDone = false;
+            bool needRecv = true;
+            while (!hsDone) {
+                if (needRecv) {
+                    const int n = LocalSendCore::detail::RecvSomeRaw(client, tmp, int(sizeof(tmp)), deadline);
+                    if (n <= 0) break;
+                    encBuf.insert(encBuf.end(), tmp, tmp + n);
+                    needRecv = false;
+                }
+                SecBuffer inBufs[2]{};
+                inBufs[0].BufferType = SECBUFFER_TOKEN;
+                inBufs[0].cbBuffer = static_cast<ULONG>(encBuf.size());
+                inBufs[0].pvBuffer = encBuf.data();
+                inBufs[1].BufferType = SECBUFFER_EMPTY;
+                SecBufferDesc inDesc{SECBUFFER_VERSION, 2, inBufs};
+
+                SecBuffer outBuf{0, SECBUFFER_TOKEN, nullptr};
+                SecBufferDesc outDesc{SECBUFFER_VERSION, 1, &outBuf};
+                DWORD outAttrs = 0;
+                const SECURITY_STATUS st = AcceptSecurityContext(
+                    &hCred, haveCtx ? &hCtx : nullptr, &inDesc, ascFlags, 0,
+                    &hCtx, &outDesc, &outAttrs, &expiry);
+
+                if (st == SEC_E_OK || st == SEC_I_CONTINUE_NEEDED ||
+                    st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                    haveCtx = true;
+                }
+                if (outBuf.pvBuffer && outBuf.cbBuffer > 0) {
+                    const bool sent = LocalSendCore::detail::SendAllRaw(
+                        client, static_cast<const uint8_t*>(outBuf.pvBuffer), outBuf.cbBuffer, deadline);
+                    FreeContextBuffer(outBuf.pvBuffer);
+                    if (!sent) break;
+                } else if (outBuf.pvBuffer) {
+                    FreeContextBuffer(outBuf.pvBuffer);
+                }
+                if (st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                    if (CompleteAuthToken(&hCtx, &outDesc) != SEC_E_OK) break;
+                }
+                if (st == SEC_E_INCOMPLETE_MESSAGE) {
+                    needRecv = true;
+                    continue;
+                }
+                const size_t prevSize = encBuf.size();
+                bool hasExtra = false;
+                for (int i = 0; i < 2; ++i) {
+                    if (inBufs[i].BufferType == SECBUFFER_EXTRA && inBufs[i].cbBuffer > 0 &&
+                        inBufs[i].cbBuffer < encBuf.size()) {
+                        const size_t extra = inBufs[i].cbBuffer;
+                        memmove(encBuf.data(), encBuf.data() + (encBuf.size() - extra), extra);
+                        encBuf.resize(extra);
+                        hasExtra = true;
+                        break;
+                    }
+                }
+                if (!hasExtra) encBuf.clear();
+                if (st == SEC_E_OK || st == SEC_I_COMPLETE_NEEDED) {
+                    hsDone = true;
+                    break;
+                }
+                if (st == SEC_I_CONTINUE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                    needRecv = encBuf.empty() || encBuf.size() == prevSize;
+                    continue;
+                }
+                break;
+            }
+
+            if (hsDone) {
+                // Read decrypted HTTP request
+                std::string req;
+                while (req.find("\r\n\r\n") == std::string::npos) {
+                    if (!encBuf.empty()) {
+                        SecBuffer bufs[4]{};
+                        bufs[0] = {static_cast<ULONG>(encBuf.size()), SECBUFFER_DATA, encBuf.data()};
+                        bufs[1].BufferType = SECBUFFER_EMPTY;
+                        bufs[2].BufferType = SECBUFFER_EMPTY;
+                        bufs[3].BufferType = SECBUFFER_EMPTY;
+                        SecBufferDesc desc{SECBUFFER_VERSION, 4, bufs};
+                        const SECURITY_STATUS st = DecryptMessage(&hCtx, &desc, 0, nullptr);
+                        if (st == SEC_E_OK) {
+                            size_t extra = 0;
+                            for (int i = 0; i < 4; ++i) {
+                                if (bufs[i].BufferType == SECBUFFER_DATA && bufs[i].cbBuffer > 0 && bufs[i].pvBuffer) {
+                                    req.append(static_cast<const char*>(bufs[i].pvBuffer), bufs[i].cbBuffer);
+                                } else if (bufs[i].BufferType == SECBUFFER_EXTRA && bufs[i].cbBuffer > 0) {
+                                    extra = bufs[i].cbBuffer;
+                                }
+                            }
+                            if (extra > 0 && extra < encBuf.size()) {
+                                memmove(encBuf.data(), encBuf.data() + (encBuf.size() - extra), extra);
+                                encBuf.resize(extra);
+                            } else {
+                                encBuf.clear();
+                            }
+                            continue;
+                        }
+                        if (st != SEC_E_INCOMPLETE_MESSAGE) break;
+                    }
+                    const int n = LocalSendCore::detail::RecvSomeRaw(client, tmp, int(sizeof(tmp)), deadline);
+                    if (n <= 0) break;
+                    encBuf.insert(encBuf.end(), tmp, tmp + n);
+                }
+
+                SecPkgContext_StreamSizes sizes{};
+                if (req.find("/ping") != std::string::npos &&
+                    QueryContextAttributesW(&hCtx, SECPKG_ATTR_STREAM_SIZES, &sizes) == SEC_E_OK) {
+                    const std::string resp =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: 11\r\n"
+                        "Connection: close\r\n\r\n"
+                        "{\"ok\":true}";
+                    std::vector<uint8_t> rec(sizes.cbHeader + resp.size() + sizes.cbTrailer);
+                    memcpy(rec.data() + sizes.cbHeader, resp.data(), resp.size());
+                    SecBuffer bufs[4]{};
+                    bufs[0] = {sizes.cbHeader, SECBUFFER_STREAM_HEADER, rec.data()};
+                    bufs[1] = {static_cast<ULONG>(resp.size()), SECBUFFER_DATA, rec.data() + sizes.cbHeader};
+                    bufs[2] = {sizes.cbTrailer, SECBUFFER_STREAM_TRAILER, rec.data() + sizes.cbHeader + resp.size()};
+                    bufs[3].BufferType = SECBUFFER_EMPTY;
+                    SecBufferDesc desc{SECBUFFER_VERSION, 4, bufs};
+                    if (EncryptMessage(&hCtx, 0, &desc, 0) == SEC_E_OK) {
+                        const size_t wireLen = size_t(bufs[0].cbBuffer) + size_t(bufs[1].cbBuffer) + size_t(bufs[2].cbBuffer);
+                        if (LocalSendCore::detail::SendAllRaw(client, rec.data(), wireLen, deadline)) {
+                            serverOk.store(true);
+                        }
+                    }
+                }
+            }
+
+            if (haveCtx) DeleteSecurityContext(&hCtx);
+            FreeCredentialsHandle(&hCred);
+            closesocket(client);
+        });
+
+        LocalSendCore::detail::OutboundHttpRequest req;
+        req.ip = "127.0.0.1";
+        req.port = port;
+        req.useHttps = true;
+        req.expectedFingerprint = cert.Fingerprint();
+        req.method = "GET";
+        req.path = "/ping";
+        req.connectTimeoutMs = 5000;
+        req.ioTimeoutMs = 5000;
+
+        const LocalSendCore::OutboundHttpResult res = LocalSendCore::detail::ExecuteOutboundHttp(req);
+        serverThread.join();
+        closesocket(listenSock);
+
+        CHECK(serverOk.load());
+        CHECK(res.error == LocalSendCore::OutboundHttpError::None);
+        CHECK(res.response.statusCode == 200);
+        CHECK(res.response.body == "{\"ok\":true}");
+        CHECK(LocalSendCore::detail::ToLowerAscii(res.peerFingerprintHex) == expectedLower);
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    RemoveDirRecursive(certDir);
+    WSACleanup();
+    return ok;
+}
+
+bool TestSchannelClientPresentsClientCertForMtls() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    const uint16_t port = FindUnusedPortRange(46520, 8);
+    std::wstring serverCertDir = MakeTempDir(L"sch_mtls_srv");
+    std::wstring clientCertDir = MakeTempDir(L"sch_mtls_cli");
+    if (port == 0 || serverCertDir.empty() || clientCertDir.empty()) {
+        RemoveDirRecursive(serverCertDir);
+        RemoveDirRecursive(clientCertDir);
+        WSACleanup();
+        return false;
+    }
+
+    auto checkImpl = [&]() -> bool {
+        LocalSendCore::CertIdentity serverCert;
+        LocalSendCore::CertIdentity clientCert;
+        CHECK(serverCert.Initialize(serverCertDir, true) && serverCert.CertContext() != nullptr);
+        CHECK(clientCert.Initialize(clientCertDir, true) && clientCert.CertContext() != nullptr);
+        const std::string expectedServerLower = LocalSendCore::detail::ToLowerAscii(serverCert.Fingerprint());
+        const std::string expectedClientLower = LocalSendCore::detail::ToLowerAscii(clientCert.Fingerprint());
+        CHECK(expectedServerLower != expectedClientLower);
+
+        SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(listenSock != INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(port);
+        BOOL reuse = TRUE;
+        setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        if (bind(listenSock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            listen(listenSock, 1) != 0) {
+            closesocket(listenSock);
+            return false;
+        }
+
+        std::atomic<bool> serverSawClientCert{false};
+        std::atomic<bool> serverOk{false};
+        std::thread serverThread([&]() {
+            SOCKET client = accept(listenSock, nullptr, nullptr);
+            if (client == INVALID_SOCKET) return;
+            u_long nb = 1;
+            ioctlsocket(client, FIONBIO, &nb);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+
+            PCCERT_CONTEXT certs[1] = {serverCert.CertContext()};
+            SCHANNEL_CRED cred{};
+            cred.dwVersion = SCHANNEL_CRED_VERSION;
+            cred.cCreds = 1;
+            cred.paCred = certs;
+            cred.dwFlags = SCH_CRED_NO_SYSTEM_MAPPER |
+                           SCH_CRED_IGNORE_NO_REVOCATION_CHECK |
+                           SCH_CRED_IGNORE_REVOCATION_OFFLINE;
+
+            CredHandle hCred{};
+            TimeStamp expiry{};
+            if (AcquireCredentialsHandleW(nullptr, const_cast<LPWSTR>(UNISP_NAME_W),
+                                          SECPKG_CRED_INBOUND, nullptr, &cred,
+                                          nullptr, nullptr, &hCred, &expiry) != SEC_E_OK) {
+                closesocket(client);
+                return;
+            }
+
+            CtxtHandle hCtx{};
+            bool haveCtx = false;
+            std::vector<uint8_t> encBuf;
+            uint8_t tmp[16384];
+            const ULONG ascFlags = ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT |
+                                   ASC_REQ_CONFIDENTIALITY | ASC_REQ_EXTENDED_ERROR |
+                                   ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM |
+                                   ASC_REQ_MUTUAL_AUTH;
+
+            bool hsDone = false;
+            bool needRecv = true;
+            while (!hsDone) {
+                if (needRecv) {
+                    const int n = LocalSendCore::detail::RecvSomeRaw(client, tmp, int(sizeof(tmp)), deadline);
+                    if (n <= 0) break;
+                    encBuf.insert(encBuf.end(), tmp, tmp + n);
+                    needRecv = false;
+                }
+                SecBuffer inBufs[2]{};
+                inBufs[0].BufferType = SECBUFFER_TOKEN;
+                inBufs[0].cbBuffer = static_cast<ULONG>(encBuf.size());
+                inBufs[0].pvBuffer = encBuf.data();
+                inBufs[1].BufferType = SECBUFFER_EMPTY;
+                SecBufferDesc inDesc{SECBUFFER_VERSION, 2, inBufs};
+
+                SecBuffer outBuf{0, SECBUFFER_TOKEN, nullptr};
+                SecBufferDesc outDesc{SECBUFFER_VERSION, 1, &outBuf};
+                DWORD outAttrs = 0;
+                const SECURITY_STATUS st = AcceptSecurityContext(
+                    &hCred, haveCtx ? &hCtx : nullptr, &inDesc, ascFlags, 0,
+                    &hCtx, &outDesc, &outAttrs, &expiry);
+
+                if (st == SEC_E_OK || st == SEC_I_CONTINUE_NEEDED ||
+                    st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                    haveCtx = true;
+                }
+                if (outBuf.pvBuffer && outBuf.cbBuffer > 0) {
+                    const bool sent = LocalSendCore::detail::SendAllRaw(
+                        client, static_cast<const uint8_t*>(outBuf.pvBuffer), outBuf.cbBuffer, deadline);
+                    FreeContextBuffer(outBuf.pvBuffer);
+                    if (!sent) break;
+                } else if (outBuf.pvBuffer) {
+                    FreeContextBuffer(outBuf.pvBuffer);
+                }
+                if (st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                    if (CompleteAuthToken(&hCtx, &outDesc) != SEC_E_OK) break;
+                }
+                if (st == SEC_E_INCOMPLETE_MESSAGE) {
+                    needRecv = true;
+                    continue;
+                }
+                const size_t prevSize = encBuf.size();
+                bool hasExtra = false;
+                for (int i = 0; i < 2; ++i) {
+                    if (inBufs[i].BufferType == SECBUFFER_EXTRA && inBufs[i].cbBuffer > 0 &&
+                        inBufs[i].cbBuffer < encBuf.size()) {
+                        const size_t extra = inBufs[i].cbBuffer;
+                        memmove(encBuf.data(), encBuf.data() + (encBuf.size() - extra), extra);
+                        encBuf.resize(extra);
+                        hasExtra = true;
+                        break;
+                    }
+                }
+                if (!hasExtra) encBuf.clear();
+                if (st == SEC_E_OK || st == SEC_I_COMPLETE_NEEDED) {
+                    hsDone = true;
+                    break;
+                }
+                if (st == SEC_I_CONTINUE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                    needRecv = encBuf.empty() || encBuf.size() == prevSize;
+                    continue;
+                }
+                break;
+            }
+
+            if (hsDone) {
+                PCCERT_CONTEXT peerClientCert = nullptr;
+                const SECURITY_STATUS certSt = QueryContextAttributesW(
+                    &hCtx, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &peerClientCert);
+                if (certSt == SEC_E_OK && peerClientCert && peerClientCert->pbCertEncoded &&
+                    peerClientCert->cbCertEncoded > 0) {
+                    const std::string gotFp = LocalSendCore::detail::ToLowerAscii(
+                        LocalSendCore::Sha256Hex(peerClientCert->pbCertEncoded, peerClientCert->cbCertEncoded));
+                    if (gotFp == expectedClientLower) {
+                        serverSawClientCert.store(true);
+                    }
+                }
+                if (peerClientCert) CertFreeCertificateContext(peerClientCert);
+
+                if (serverSawClientCert.load()) {
+                    std::string req;
+                    while (req.find("\r\n\r\n") == std::string::npos) {
+                        if (!encBuf.empty()) {
+                            SecBuffer bufs[4]{};
+                            bufs[0] = {static_cast<ULONG>(encBuf.size()), SECBUFFER_DATA, encBuf.data()};
+                            bufs[1].BufferType = SECBUFFER_EMPTY;
+                            bufs[2].BufferType = SECBUFFER_EMPTY;
+                            bufs[3].BufferType = SECBUFFER_EMPTY;
+                            SecBufferDesc desc{SECBUFFER_VERSION, 4, bufs};
+                            const SECURITY_STATUS st = DecryptMessage(&hCtx, &desc, 0, nullptr);
+                            if (st == SEC_E_OK) {
+                                size_t extra = 0;
+                                for (int i = 0; i < 4; ++i) {
+                                    if (bufs[i].BufferType == SECBUFFER_DATA && bufs[i].cbBuffer > 0 && bufs[i].pvBuffer) {
+                                        req.append(static_cast<const char*>(bufs[i].pvBuffer), bufs[i].cbBuffer);
+                                    } else if (bufs[i].BufferType == SECBUFFER_EXTRA && bufs[i].cbBuffer > 0) {
+                                        extra = bufs[i].cbBuffer;
+                                    }
+                                }
+                                if (extra > 0 && extra < encBuf.size()) {
+                                    memmove(encBuf.data(), encBuf.data() + (encBuf.size() - extra), extra);
+                                    encBuf.resize(extra);
+                                } else {
+                                    encBuf.clear();
+                                }
+                                continue;
+                            }
+                            if (st != SEC_E_INCOMPLETE_MESSAGE) break;
+                        }
+                        const int n = LocalSendCore::detail::RecvSomeRaw(client, tmp, int(sizeof(tmp)), deadline);
+                        if (n <= 0) break;
+                        encBuf.insert(encBuf.end(), tmp, tmp + n);
+                    }
+
+                    SecPkgContext_StreamSizes sizes{};
+                    if (req.find("/mtls") != std::string::npos &&
+                        QueryContextAttributesW(&hCtx, SECPKG_ATTR_STREAM_SIZES, &sizes) == SEC_E_OK) {
+                        const std::string resp =
+                            "HTTP/1.1 200 OK\r\n"
+                            "Content-Type: application/json\r\n"
+                            "Content-Length: 13\r\n"
+                            "Connection: close\r\n\r\n"
+                            "{\"mtls\":true}";
+                        std::vector<uint8_t> rec(sizes.cbHeader + resp.size() + sizes.cbTrailer);
+                        memcpy(rec.data() + sizes.cbHeader, resp.data(), resp.size());
+                        SecBuffer bufs[4]{};
+                        bufs[0] = {sizes.cbHeader, SECBUFFER_STREAM_HEADER, rec.data()};
+                        bufs[1] = {static_cast<ULONG>(resp.size()), SECBUFFER_DATA, rec.data() + sizes.cbHeader};
+                        bufs[2] = {sizes.cbTrailer, SECBUFFER_STREAM_TRAILER, rec.data() + sizes.cbHeader + resp.size()};
+                        bufs[3].BufferType = SECBUFFER_EMPTY;
+                        SecBufferDesc desc{SECBUFFER_VERSION, 4, bufs};
+                        if (EncryptMessage(&hCtx, 0, &desc, 0) == SEC_E_OK) {
+                            const size_t wireLen = size_t(bufs[0].cbBuffer) + size_t(bufs[1].cbBuffer) + size_t(bufs[2].cbBuffer);
+                            if (LocalSendCore::detail::SendAllRaw(client, rec.data(), wireLen, deadline)) {
+                                serverOk.store(true);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (haveCtx) DeleteSecurityContext(&hCtx);
+            FreeCredentialsHandle(&hCred);
+            closesocket(client);
+        });
+
+        LocalSendCore::detail::OutboundHttpRequest req;
+        req.ip = "127.0.0.1";
+        req.port = port;
+        req.useHttps = true;
+        req.expectedFingerprint = serverCert.Fingerprint();
+        req.clientCert = clientCert.CertContext();
+        req.method = "GET";
+        req.path = "/mtls";
+        req.connectTimeoutMs = 5000;
+        req.ioTimeoutMs = 5000;
+
+        const LocalSendCore::OutboundHttpResult res = LocalSendCore::detail::ExecuteOutboundHttp(req);
+        serverThread.join();
+        closesocket(listenSock);
+
+        CHECK(serverSawClientCert.load());
+        CHECK(serverOk.load());
+        CHECK(res.error == LocalSendCore::OutboundHttpError::None);
+        CHECK(res.response.statusCode == 200);
+        CHECK(res.response.body == "{\"mtls\":true}");
+        CHECK(LocalSendCore::detail::ToLowerAscii(res.peerFingerprintHex) == expectedServerLower);
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    RemoveDirRecursive(serverCertDir);
+    RemoveDirRecursive(clientCertDir);
+    WSACleanup();
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -3374,6 +3850,8 @@ int main() {
     RunTest("DiscoveryForceSubnetScan", TestDiscoveryForceSubnetScan);
     RunTest("SchannelPerCallTimeoutOverride", TestSchannelPerCallTimeoutOverride);
     RunTest("SchannelClientLoopbackAndPinning", TestSchannelClientLoopbackAndPinning);
+    RunTest("SchannelClientHandlesServerCertificateRequest", TestSchannelClientHandlesServerCertificateRequest);
+    RunTest("SchannelClientPresentsClientCertForMtls", TestSchannelClientPresentsClientCertForMtls);
 
     std::cout << g_passed << "/" << (g_passed + g_failed) << " passed\n";
     return g_failed == 0 ? 0 : 1;

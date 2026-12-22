@@ -835,6 +835,9 @@ We love community contributions! To ensure high-quality updates, please follow t
 #define Network MinGW_SecurityLogonType_Network
 #include <security.h>
 #undef Network
+#ifndef SCHANNEL_USE_BLACKLISTS
+#define SCHANNEL_USE_BLACKLISTS
+#endif
 #include <schannel.h>
 #include <ncrypt.h>
 #include <bcrypt.h>
@@ -4789,7 +4792,7 @@ class SchannelClientSession {
     // Borrows sock; caller retains ownership.
     void SetCancelFlag(const std::atomic<bool>* cancelFlag) { cancelFlag_ = cancelFlag; }
 
-    bool ConnectAndHandshake(SOCKET sock, int timeoutMs) {
+    bool ConnectAndHandshake(SOCKET sock, int timeoutMs, PCCERT_CONTEXT clientCert = nullptr) {
         Shutdown();
         peerFingerprintHex_.clear();
         lastSecStatus_ = SEC_E_OK;
@@ -4800,31 +4803,53 @@ class SchannelClientSession {
         }
         timeoutMs_ = (timeoutMs > 0) ? timeoutMs : 10000;
         sock_ = sock;
+        hasClientCert_ = (clientCert != nullptr);
 
-        SCHANNEL_CRED cred{};
-        cred.dwVersion = SCHANNEL_CRED_VERSION;
-        cred.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION |
-                       SCH_CRED_NO_DEFAULT_CREDS |
-                       SCH_CRED_NO_SERVERNAME_CHECK |
-                       SCH_CRED_IGNORE_NO_REVOCATION_CHECK |
-                       SCH_CRED_IGNORE_REVOCATION_OFFLINE;
-
-        DWORD protoAttempts[3] = {};
-        int numAttempts = 0;
-#ifdef SP_PROT_TLS1_3_CLIENT
-        protoAttempts[numAttempts++] = SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT;
-#endif
-        protoAttempts[numAttempts++] = SP_PROT_TLS1_2_CLIENT;
-        protoAttempts[numAttempts++] = 0;
-
+        const DWORD credFlags = SCH_CRED_MANUAL_CRED_VALIDATION |
+                                SCH_CRED_NO_DEFAULT_CREDS |
+                                SCH_CRED_NO_SERVERNAME_CHECK |
+                                SCH_CRED_IGNORE_NO_REVOCATION_CHECK |
+                                SCH_CRED_IGNORE_REVOCATION_OFFLINE;
+        PCCERT_CONTEXT credsArr[1] = {clientCert};
         SECURITY_STATUS st = SEC_E_INTERNAL_ERROR;
         TimeStamp expiry{};
-        for (int i = 0; i < numAttempts; ++i) {
-            cred.grbitEnabledProtocols = protoAttempts[i];
+
+#ifdef SCH_CREDENTIALS_VERSION
+        {
+            TLS_PARAMETERS tlsParams{};
+            tlsParams.grbitDisabledProtocols =
+                SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT |
+                SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT;
+
+            SCH_CREDENTIALS schCred{};
+            schCred.dwVersion = SCH_CREDENTIALS_VERSION;
+            schCred.cCreds = clientCert ? 1u : 0u;
+            schCred.paCred = clientCert ? credsArr : nullptr;
+            schCred.dwFlags = credFlags;
+            schCred.cTlsParameters = 1;
+            schCred.pTlsParameters = &tlsParams;
+
             st = AcquireCredentialsHandleW(
                 nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_OUTBOUND,
-                nullptr, &cred, nullptr, nullptr, &cred_, &expiry);
-            if (st == SEC_E_OK) break;
+                nullptr, &schCred, nullptr, nullptr, &cred_, &expiry);
+        }
+#endif
+
+        if (st != SEC_E_OK) {
+            SCHANNEL_CRED cred{};
+            cred.dwVersion = SCHANNEL_CRED_VERSION;
+            cred.cCreds = clientCert ? 1u : 0u;
+            cred.paCred = clientCert ? credsArr : nullptr;
+            cred.dwFlags = credFlags;
+
+            const DWORD protoAttempts[2] = {SP_PROT_TLS1_2_CLIENT, 0};
+            for (int i = 0; i < 2; ++i) {
+                cred.grbitEnabledProtocols = protoAttempts[i];
+                st = AcquireCredentialsHandleW(
+                    nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_OUTBOUND,
+                    nullptr, &cred, nullptr, nullptr, &cred_, &expiry);
+                if (st == SEC_E_OK) break;
+            }
         }
         if (st != SEC_E_OK) {
             lastSecStatus_ = st;
@@ -5053,6 +5078,7 @@ class SchannelClientSession {
         streamSizes_ = {};
         connected_ = false;
         eof_ = false;
+        hasClientCert_ = false;
         sock_ = INVALID_SOCKET;
     }
 
@@ -5109,10 +5135,14 @@ class SchannelClientSession {
 
     bool RunHandshakeLoop(std::chrono::steady_clock::time_point deadline, bool initialCall) {
         constexpr size_t kMaxHandshakeBytes = 256 * 1024;
-        const ULONG reqFlags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT |
-                               ISC_REQ_CONFIDENTIALITY | ISC_REQ_EXTENDED_ERROR |
-                               ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM |
-                               ISC_REQ_MANUAL_CRED_VALIDATION;
+        ULONG reqFlags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT |
+                         ISC_REQ_CONFIDENTIALITY | ISC_REQ_EXTENDED_ERROR |
+                         ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM |
+                         ISC_REQ_MANUAL_CRED_VALIDATION;
+        if (hasClientCert_) {
+            reqFlags |= ISC_REQ_USE_SUPPLIED_CREDS;
+        }
+        int incompleteCredRetries = 0;
         uint8_t recvTmp[16384];
         bool firstClientHello = initialCall;
         bool needRecv = !initialCall && encBuf_.empty();
@@ -5140,7 +5170,7 @@ class SchannelClientSession {
             SecBuffer inBuffers[2]{};
             SecBufferDesc inDesc{SECBUFFER_VERSION, 2, inBuffers};
             SecBufferDesc* pInDesc = nullptr;
-            if (!firstClientHello) {
+            if (!firstClientHello && !encBuf_.empty()) {
                 inBuffers[0].BufferType = SECBUFFER_TOKEN;
                 inBuffers[0].cbBuffer = static_cast<ULONG>(encBuf_.size());
                 inBuffers[0].pvBuffer = encBuf_.data();
@@ -5161,7 +5191,8 @@ class SchannelClientSession {
                 pInDesc, 0, &ctx_, &outDesc, &outAttrs, &expiry);
 
             if (st == SEC_E_OK || st == SEC_I_CONTINUE_NEEDED ||
-                st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE ||
+                st == SEC_I_INCOMPLETE_CREDENTIALS) {
                 haveCtx_ = true;
             }
 
@@ -5213,6 +5244,15 @@ class SchannelClientSession {
             if (st == SEC_E_OK || st == SEC_I_COMPLETE_NEEDED) {
                 return true;
             }
+            if (st == SEC_I_INCOMPLETE_CREDENTIALS) {
+                if (++incompleteCredRetries > 2) {
+                    lastSecStatus_ = st;
+                    return false;
+                }
+                reqFlags |= ISC_REQ_USE_SUPPLIED_CREDS;
+                needRecv = false;
+                continue;
+            }
             if (st == SEC_I_CONTINUE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
                 needRecv = encBuf_.empty() || (encBuf_.size() == prevEncSize);
                 continue;
@@ -5232,6 +5272,7 @@ class SchannelClientSession {
     bool haveCtx_ = false;
     bool connected_ = false;
     bool eof_ = false;
+    bool hasClientCert_ = false;
     std::string peerFingerprintHex_;
     SECURITY_STATUS lastSecStatus_ = SEC_E_OK;
     int lastWsaError_ = 0;
@@ -5729,6 +5770,7 @@ struct OutboundHttpRequest {
     uint16_t port = 0;
     bool useHttps = true;
     std::string expectedFingerprint;  // Verified BEFORE first HTTP byte when useHttps && non-empty.
+    PCCERT_CONTEXT clientCert = nullptr;
     std::string method = "POST";
     std::string path = "/";
     std::vector<std::pair<std::string, std::string>> headers;
@@ -5806,7 +5848,7 @@ inline OutboundHttpResult ExecuteOutboundHttp(const OutboundHttpRequest& req) {
         const int hsTimeoutMs = std::max(
             req.connectTimeoutMs > 0 ? req.connectTimeoutMs : 5000,
             std::min(req.ioTimeoutMs > 0 ? req.ioTimeoutMs : 5000, 10000));
-        if (!tls.ConnectAndHandshake(sock, hsTimeoutMs)) {
+        if (!tls.ConnectAndHandshake(sock, hsTimeoutMs, req.clientCert)) {
             if (isCancelled()) {
                 res.error = OutboundHttpError::Cancelled;
             } else {
@@ -5965,7 +6007,8 @@ inline RegisterResult PostRegisterRequest(const std::string& ip,
                                           DWORD connectTimeoutMs,
                                           DWORD ioTimeoutMs,
                                           PeerInfo* outPeer,
-                                          const std::atomic<bool>* cancelFlag = nullptr) {
+                                          const std::atomic<bool>* cancelFlag = nullptr,
+                                          PCCERT_CONTEXT clientCert = nullptr) {
     if (ip.empty() || port == 0) return RegisterResult::Failed;
     const bool hasPin = useHttps && !expectedFingerprint.empty();
     if (hasPin && !IsHexOfLength(expectedFingerprint, 64)) {
@@ -5980,6 +6023,7 @@ inline RegisterResult PostRegisterRequest(const std::string& ip,
     req.port = port;
     req.useHttps = useHttps;
     req.expectedFingerprint = hasPin ? expectedFingerprint : std::string();
+    req.clientCert = clientCert;
     req.method = "POST";
     req.path = "/api/localsend/v2/register";
     req.headers.emplace_back("Content-Type", "application/json");
@@ -6101,6 +6145,7 @@ struct DiscoveryConfig {
     std::function<PeerInfo()> getSelfInfo;
     bool receiveEnabled = true;
     uint16_t preferredPort = kDefaultPort;
+    PCCERT_CONTEXT clientCert = nullptr;
     std::function<std::vector<std::string>()> scanTargetsOverride;
 };
 
@@ -6419,7 +6464,8 @@ class DiscoveryService {
                 replyQueue_.pop_front();
             }
 
-            if (!SnapshotConfig().receiveEnabled) continue;
+            const DiscoveryConfig replyCfg = SnapshotConfig();
+            if (!replyCfg.receiveEnabled) continue;
 
             const PeerInfo self = SnapshotSelfInfo();
             const bool useHttps = (detail::ToLowerAscii(item.peer.protocol) != "http");
@@ -6431,7 +6477,7 @@ class DiscoveryService {
                 const auto regRes = detail::PostRegisterRequest(
                     item.peer.ip, item.peer.port, useHttps,
                     useHttps ? item.peer.fingerprint : std::string(),
-                    body, 1500, 2000, &updatedPeer, &stopping_);
+                    body, 1500, 2000, &updatedPeer, &stopping_, replyCfg.clientCert);
                 if (regRes == detail::RegisterResult::Ok) {
                     registered = true;
                     peerTable_.Upsert(updatedPeer, self.fingerprint, GetTickCount64());
@@ -6500,7 +6546,7 @@ class DiscoveryService {
                     PeerInfo found;
                     auto res = detail::PostRegisterRequest(
                         ip, scanPort, true, std::string(), regBody,
-                        kScanConnectTimeoutMs, kScanIoTimeoutMs, &found, &stopping_);
+                        kScanConnectTimeoutMs, kScanIoTimeoutMs, &found, &stopping_, cfg.clientCert);
                     if (res == detail::RegisterResult::Failed &&
                         !stopping_.load(std::memory_order_acquire)) {
                         res = detail::PostRegisterRequest(
@@ -6561,7 +6607,8 @@ class SendClient {
                    const PeerInfo& target,
                    const std::vector<FileEntry>& files,
                    const std::string& pin,
-                   SendCallbacks cb) {
+                   SendCallbacks cb,
+                   PCCERT_CONTEXT clientCert = nullptr) {
         if (worker_.joinable()) {
             if (sending_.load(std::memory_order_acquire)) {
                 Cancel();
@@ -6573,8 +6620,8 @@ class SendClient {
         }
         cancelled_.store(false, std::memory_order_release);
         sending_.store(true, std::memory_order_release);
-        worker_ = std::thread([this, self, target, files, pin, cb = std::move(cb)]() mutable {
-            RunSendWorker(self, target, files, pin, std::move(cb));
+        worker_ = std::thread([this, self, target, files, pin, cb = std::move(cb), clientCert]() mutable {
+            RunSendWorker(self, target, files, pin, std::move(cb), clientCert);
         });
         return true;
     }
@@ -6610,7 +6657,8 @@ class SendClient {
                                      uint16_t port,
                                      bool useHttps,
                                      const std::string& expectedFp,
-                                     const std::string& sessionId) {
+                                     const std::string& sessionId,
+                                     PCCERT_CONTEXT clientCert = nullptr) {
         if (ip.empty() || port == 0 || sessionId.empty()) return;
         if (useHttps && !detail::IsHexOfLength(expectedFp, 64)) return;
 
@@ -6619,6 +6667,7 @@ class SendClient {
         req.port = port;
         req.useHttps = useHttps;
         req.expectedFingerprint = useHttps ? expectedFp : std::string();
+        req.clientCert = clientCert;
         req.method = "POST";
         req.path = "/api/localsend/v2/cancel?sessionId=" + detail::UrlEncode(sessionId);
         req.hasBody = false;
@@ -6633,7 +6682,8 @@ class SendClient {
                        const PeerInfo& target,
                        const std::vector<FileEntry>& rawFiles,
                        const std::string& pin,
-                       SendCallbacks cb) {
+                       SendCallbacks cb,
+                       PCCERT_CONTEXT clientCert) {
         struct SendingGuard {
             std::atomic<bool>& flag;
             ~SendingGuard() { flag.store(false, std::memory_order_release); }
@@ -6710,6 +6760,7 @@ class SendClient {
                 req.port = target.port;
                 req.useHttps = useHttps;
                 req.expectedFingerprint = useHttps ? expectedFp : std::string();
+                req.clientCert = clientCert;
                 req.method = "POST";
                 req.path = prepPathUtf8;
                 req.headers.emplace_back("Content-Type", "application/json");
@@ -6844,6 +6895,7 @@ class SendClient {
                 req.port = target.port;
                 req.useHttps = useHttps;
                 req.expectedFingerprint = useHttps ? expectedFp : std::string();
+                req.clientCert = clientCert;
                 req.method = "POST";
                 req.path = uploadPathUtf8;
                 req.headers.emplace_back("Content-Type", "application/octet-stream");
@@ -6917,7 +6969,7 @@ class SendClient {
         } while (false);
 
         if (!succeeded && !pinRequired && !certFailed && !sessionId.empty()) {
-            SendBestEffortCancel(target.ip, target.port, useHttps, expectedFp, sessionId);
+            SendBestEffortCancel(target.ip, target.port, useHttps, expectedFp, sessionId, clientCert);
         }
 
         if (succeeded) {
@@ -29694,6 +29746,16 @@ void SyncLocalSendServices(const Settings& next) {
             }
 
             if (needCertInit) {
+                if (g_localSend.sendClient) {
+                    g_localSend.sendClient.reset();
+                    g_localSend.sendClient = std::make_unique<LocalSendCore::SendClient>();
+                }
+                if (g_localSend.discoveryRunning) {
+                    g_localSend.discovery.Stop();
+                    g_localSend.discoveryRunning = false;
+                    g_localSend.discoveryPreferredPort = 0;
+                    g_localSend.discoveryReceiveEnabled = false;
+                }
                 const std::wstring storageDir = GetLocalSendStorageDir();
                 bool ok = false;
                 if (!storageDir.empty()) {
@@ -29757,6 +29819,7 @@ void SyncLocalSendServices(const Settings& next) {
             dcfg.getSelfInfo = BuildLocalSendSelfInfo;
             dcfg.receiveEnabled = effectiveReceive;
             dcfg.preferredPort = static_cast<uint16_t>(next.localSendPort);
+            dcfg.clientCert = g_localSend.cert.CertContext();
 
             if (!g_localSend.discoveryRunning ||
                 g_localSend.discoveryPreferredPort != next.localSendPort) {
@@ -30138,7 +30201,8 @@ void StartLocalSendToPeer(const LocalSendCore::PeerInfo& target, const std::stri
     {
         std::lock_guard lock(g_localSend.lifecycleMu);
         if (g_localSendLifecycleReady.load(std::memory_order_acquire) && g_localSend.sendClient) {
-            started = g_localSend.sendClient->StartSend(self, target, files, pin, std::move(cb));
+            started = g_localSend.sendClient->StartSend(
+                self, target, files, pin, std::move(cb), g_localSend.cert.CertContext());
         }
     }
     if (!started) {
@@ -31883,7 +31947,7 @@ class Renderer {
 
     bool Render(const SharedState& state, const Settings& settings, const Activity& primary,
                 const std::optional<Activity>& secondary, float width, float height,
-                float nudge, bool hover, bool pinned, double now) {
+                float nudge, bool hover, bool pinned, double now, float hoverScale = 1.0f) {
         EnsureTextFormats(settings.sizeScale, settings.fontFamily, settings.textScale);
 
         width = std::max(width, 0.0f);
@@ -31910,12 +31974,14 @@ class Renderer {
         // spring size alone under-reports what is actually painted. Using it for the dirty rect
         // clipped the pills with a hard vertical edge and left old pixels behind (the "duplicated
         // slice" that showed up when a fullscreen app triggered Do Not Disturb next to the media pill).
-        float extentW = width;
-        float extentH = height;
+        const float safeHoverScale = Clamp(hoverScale, 0.95f, 1.08f);
+        const float scalePad = std::max(1.0f, safeHoverScale);
+        float extentW = width * scalePad;
+        float extentH = height * scalePad;
         if (secondary) {
             const float pairGap = 12.0f * settings.sizeScale;
-            extentW = std::max(extentW, primary.width + pairGap + secondary->width);
-            extentH = std::max(extentH, std::max(primary.height, secondary->height));
+            extentW = std::max(extentW, (primary.width + pairGap + secondary->width) * scalePad);
+            extentH = std::max(extentH, std::max(primary.height, secondary->height) * scalePad);
         }
 
         // Structural changes (pill count / kind) and the frame where a size animation settles
@@ -31924,7 +31990,8 @@ class Renderer {
                               ((secondary ? static_cast<int>(secondary->kind) + 1 : 0) << 9);
         const bool structureChanged = layoutSig != lastLayoutSig_;
         const bool sizeMoving = std::fabs(width - lastDrawW_) > 0.01f ||
-                                std::fabs(height - lastDrawH_) > 0.01f;
+                                std::fabs(height - lastDrawH_) > 0.01f ||
+                                std::fabs(safeHoverScale - lastDrawHoverScale_) > 0.0005f;
         const bool sizeSettled = !sizeMoving && sizeWasMoving_;
         const bool forceFull = g_forceFullPaint.exchange(false, std::memory_order_relaxed);
         // Full-screen apps hand the surface to DWM differently; while the island resizes on top of
@@ -31933,6 +32000,7 @@ class Renderer {
         lastLayoutSig_ = layoutSig;
         lastDrawW_ = width;
         lastDrawH_ = height;
+        lastDrawHoverScale_ = safeHoverScale;
         sizeWasMoving_ = sizeMoving;
 
         // Full repaint when anything about the window itself changed, plus once a
@@ -32009,8 +32077,7 @@ class Renderer {
         islandHiding_ = primary.width < 1.0f && primary.height < 1.0f && !secondary;
 
         g_frameMicDots = {};
-        const float hoverScale = (settings.expandOnHover && (hover || pinned)) ? 1.025f : 1.0f;
-        const float scale = hoverScale;
+        const float scale = safeHoverScale;
         hoverScale_ = scale;
 
 
@@ -43107,6 +43174,7 @@ class Renderer {
     int lastLayoutSig_ = -1;        // pill count / kinds of the previous frame
     float lastDrawW_ = -1.0f;       // spring size of the previous frame
     float lastDrawH_ = -1.0f;
+    float lastDrawHoverScale_ = 1.0f;
     bool sizeWasMoving_ = false;    // previous frame was still resizing
 
     // Pills drawn this frame, in client px, for the DWM backdrop windows (#59).
@@ -46785,10 +46853,12 @@ DWORD WINAPI RenderThreadProc(void*) {
     SpringValue heightSpring;
     SpringValue nudgeSpring;
     SpringValue volumeBarSpring;
+    SpringValue hoverScaleSpring;
     const auto initial = CurrentSettings();
     widthSpring.Reset((initial->autoHideIdleSeconds == -1 ? 0.0f : 120.0f) * initial->sizeScale);
     heightSpring.Reset((initial->autoHideIdleSeconds == -1 ? 0.0f : 36.0f) * initial->sizeScale);
     nudgeSpring.Reset(0.0f);
+    hoverScaleSpring.Reset(1.0f);
 
     IslandKind previousPrimary = IslandKind::Idle;
     auto previousFrame = std::chrono::steady_clock::now();
@@ -46944,7 +47014,9 @@ DWORD WINAPI RenderThreadProc(void*) {
             std::fabs(widthSpring.value - widthSpring.target) > 0.5f ||
             std::fabs(heightSpring.value - heightSpring.target) > 0.5f ||
             std::fabs(widthSpring.velocity) > 0.5f ||
-            std::fabs(heightSpring.velocity) > 0.5f;
+            std::fabs(heightSpring.velocity) > 0.5f ||
+            std::fabs(hoverScaleSpring.value - hoverScaleSpring.target) > 0.0005f ||
+            std::fabs(hoverScaleSpring.velocity) > 0.0005f;
         const bool pollBusy = tabBusy || springBusy;
         if (now >= nextBatteryPoll) {
             UpdateBatterySnapshot();
@@ -47374,11 +47446,14 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         widthSpring.target = targetWidth;
         heightSpring.target = targetHeight;
+        const float hoverScaleTarget = (frameSettings->expandOnHover && (hover || pinned)) ? 1.025f : 1.0f;
+        hoverScaleSpring.target = hoverScaleTarget;
 
         if (justUnhidden || (unhideGraceActive && widthSpring.value < 0.5f && targetWidth > 1.0f)) {
             widthSpring.Reset(targetWidth);
             heightSpring.Reset(targetHeight);
             nudgeSpring.Reset(0.0f);
+            hoverScaleSpring.Reset(hoverScaleTarget);
         }
 
         const auto currentFrame = std::chrono::steady_clock::now();
@@ -47434,6 +47509,23 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         nudgeSpring.Step(dt * speed, 280.0f * styleStiffnessMult, 24.0f * styleDampingMult);
 
+        float hoverScaleStiffness = 280.0f * styleStiffnessMult;
+        float hoverScaleDamping = 24.0f * styleDampingMult;
+        if (hoverScaleSpring.target > hoverScaleSpring.value) {
+            hoverScaleStiffness = 380.0f * styleStiffnessMult;
+            hoverScaleDamping = 26.0f * styleDampingMult;
+        } else if (hoverScaleSpring.target < hoverScaleSpring.value) {
+            hoverScaleStiffness = 200.0f * styleStiffnessMult;
+            hoverScaleDamping = 28.0f * styleDampingMult;
+        }
+        hoverScaleSpring.Step(dt * speed, hoverScaleStiffness, hoverScaleDamping);
+        hoverScaleSpring.value = Clamp(hoverScaleSpring.value, 0.95f, 1.08f);
+        if (std::abs(hoverScaleSpring.target - hoverScaleSpring.value) <= 0.0005f &&
+            std::abs(hoverScaleSpring.velocity) <= 0.0005f) {
+            hoverScaleSpring.value = hoverScaleSpring.target;
+            hoverScaleSpring.velocity = 0.0f;
+        }
+
         // Tracks the live level while the flyout is closed, so opening it doesn't sweep from a stale value.
         if (snapshot.volume.active) {
             volumeBarSpring.target = static_cast<float>(snapshot.volume.percent);
@@ -47475,7 +47567,8 @@ DWORD WINAPI RenderThreadProc(void*) {
         if (std::abs(widthSpring.velocity) > 0.01f || std::abs(widthSpring.target - widthSpring.value) > 0.01f ||
             std::abs(heightSpring.velocity) > 0.01f || std::abs(heightSpring.target - heightSpring.value) > 0.01f ||
             std::abs(nudgeSpring.velocity) > 0.01f || std::abs(nudgeSpring.target - nudgeSpring.value) > 0.01f ||
-            std::abs(volumeBarSpring.velocity) > 0.01f || std::abs(volumeBarSpring.target - volumeBarSpring.value) > 0.01f) {
+            std::abs(volumeBarSpring.velocity) > 0.01f || std::abs(volumeBarSpring.target - volumeBarSpring.value) > 0.01f ||
+            std::abs(hoverScaleSpring.velocity) > 0.0005f || std::abs(hoverScaleSpring.target - hoverScaleSpring.value) > 0.0005f) {
             needsRender = true;
         }
 
@@ -47857,7 +47950,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             }
             renderer->Render(snapshot, renderSettings, primary, secondary,
                             widthSpring.value, heightSpring.value, nudgeSpring.value,
-                            hover, pinned, now);
+                            hover, pinned, now, hoverScaleSpring.value);
         }
 
         // --- Zero-CPU parking for auto-hidden states (idle timeout / fullscreen) ---
