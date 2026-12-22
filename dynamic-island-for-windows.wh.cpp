@@ -28270,6 +28270,7 @@ struct LocalSendRuntime {
 
     // Guarded by g_stateMutex (snapshot lives in SharedState::localSend).
     std::string activeIncomingSessionId;
+    std::string cancelledIncomingSessionId;
     std::vector<LocalSendCore::FileEntry> stagedFiles;
     LocalSendCore::PeerInfo activeTarget;
     uint64_t activeSendGen = 0;
@@ -28277,7 +28278,6 @@ struct LocalSendRuntime {
     uint64_t lastRecvProgressMs = 0;
     int lastRecvFileIndex = -1;
     int lastSendFileIndex = -1;
-    bool userCancelledReceive = false;
     bool pendingPinFocus = false;
 
     // Declaration order ensures reverse destruction tears down sendClient,
@@ -28427,7 +28427,9 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
         {
             std::lock_guard lock(g_stateMutex);
             g_localSend.activeIncomingSessionId = sessionId;
-            g_localSend.userCancelledReceive = false;
+            if (g_localSend.cancelledIncomingSessionId != sessionId) {
+                g_localSend.cancelledIncomingSessionId.clear();
+            }
             g_localSend.lastRecvProgressMs = 0;
             g_localSend.lastRecvFileIndex = -1;
             LocalSendSnapshot snap;
@@ -28467,9 +28469,16 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
         bool silent = false;
         {
             std::lock_guard lock(g_stateMutex);
+            if (!g_localSend.cancelledIncomingSessionId.empty() &&
+                sessionId == g_localSend.cancelledIncomingSessionId) {
+                return;
+            }
             if (!g_localSend.activeIncomingSessionId.empty() &&
                 g_localSend.activeIncomingSessionId != sessionId) {
                 return;
+            }
+            if (!g_localSend.cancelledIncomingSessionId.empty()) {
+                g_localSend.cancelledIncomingSessionId.clear();
             }
             auto& snap = g_state.localSend;
             const bool first = (snap.phase != LocalSendPhase::Receiving) ||
@@ -28516,13 +28525,16 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
         bool silent = false;
         {
             std::lock_guard lock(g_stateMutex);
+            if (!g_localSend.cancelledIncomingSessionId.empty() &&
+                sessionId == g_localSend.cancelledIncomingSessionId) {
+                return;
+            }
             if (!g_localSend.activeIncomingSessionId.empty() &&
                 g_localSend.activeIncomingSessionId != sessionId) {
                 return;
             }
             silent = g_state.localSend.silentReceive;
             g_localSend.activeIncomingSessionId.clear();
-            g_localSend.userCancelledReceive = false;
             g_localSend.lastRecvProgressMs = 0;
             g_localSend.lastRecvFileIndex = -1;
             g_state.localSend = LocalSendSnapshot{};
@@ -28592,25 +28604,33 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
     };
     cb.onReceiveFailed = [](const std::string& sessionId, const std::wstring& reason) {
         bool silent = false;
-        bool userCancelled = false;
+        bool cancelledMatch = false;
         {
             std::lock_guard lock(g_stateMutex);
-            if (!g_localSend.activeIncomingSessionId.empty() &&
-                g_localSend.activeIncomingSessionId != sessionId) {
-                return;
+            if (!g_localSend.cancelledIncomingSessionId.empty() &&
+                sessionId == g_localSend.cancelledIncomingSessionId) {
+                g_localSend.cancelledIncomingSessionId.clear();
+                cancelledMatch = true;
+            } else {
+                if (!g_localSend.activeIncomingSessionId.empty() &&
+                    g_localSend.activeIncomingSessionId != sessionId) {
+                    return;
+                }
+                silent = g_state.localSend.silentReceive;
+                g_localSend.activeIncomingSessionId.clear();
+                g_localSend.lastRecvProgressMs = 0;
+                g_localSend.lastRecvFileIndex = -1;
+                g_state.localSend = LocalSendSnapshot{};
             }
-            silent = g_state.localSend.silentReceive;
-            userCancelled = g_localSend.userCancelledReceive;
-            g_localSend.activeIncomingSessionId.clear();
-            g_localSend.userCancelledReceive = false;
-            g_localSend.lastRecvProgressMs = 0;
-            g_localSend.lastRecvFileIndex = -1;
-            g_state.localSend = LocalSendSnapshot{};
+        }
+        if (cancelledMatch) {
+            Wh_Log(L"LocalSend: receive failed: %s", reason.c_str());
+            return;
         }
         const bool suppressUi = silent || g_manuallyHidden.load() ||
                                 g_isFullscreen.load(std::memory_order_relaxed);
         if (!suppressUi) {
-            if (!userCancelled && reason != L"Transfer cancelled." && !reason.empty()) {
+            if (reason != L"Transfer cancelled." && !reason.empty()) {
                 LocalTransfer::SetPill(DropMode::Error, L"Receive failed", reason, 4.0);
             } else {
                 g_layoutDirty = true;
@@ -28632,7 +28652,6 @@ void ResetLocalSendSnapshotIfActive() {
             g_localSend.stagedFiles.clear();
             g_localSend.activeTarget = LocalSendCore::PeerInfo{};
             g_localSend.pendingPinFocus = false;
-            g_localSend.userCancelledReceive = false;
             ++g_localSend.activeSendGen;
             g_state.localSend = LocalSendSnapshot{};
             changed = true;
@@ -29265,7 +29284,7 @@ void HandleLocalSendClick(HWND hwnd, int xPos, int yPos) {
                 std::lock_guard lock(g_stateMutex);
                 if (g_state.localSend.phase == LocalSendPhase::IncomingPrompt) {
                     sid = g_localSend.activeIncomingSessionId;
-                    g_localSend.userCancelledReceive = true;
+                    g_localSend.cancelledIncomingSessionId = sid;
                     g_localSend.activeIncomingSessionId.clear();
                     g_state.localSend = LocalSendSnapshot{};
                 }
@@ -29282,7 +29301,7 @@ void HandleLocalSendClick(HWND hwnd, int xPos, int yPos) {
                 std::lock_guard lock(g_stateMutex);
                 phase = g_state.localSend.phase;
                 if (phase == LocalSendPhase::Receiving) {
-                    g_localSend.userCancelledReceive = true;
+                    g_localSend.cancelledIncomingSessionId = g_localSend.activeIncomingSessionId;
                     g_localSend.activeIncomingSessionId.clear();
                     g_state.localSend = LocalSendSnapshot{};
                 } else if (phase == LocalSendPhase::Preparing || phase == LocalSendPhase::Uploading) {
@@ -45740,7 +45759,6 @@ DWORD WINAPI RenderThreadProc(void*) {
                 g_localSend.stagedFiles.clear();
                 g_localSend.activeTarget = LocalSendCore::PeerInfo{};
                 g_localSend.pendingPinFocus = false;
-                g_localSend.userCancelledReceive = false;
                 g_state.localSend = LocalSendSnapshot{};
                 snapshot.localSend = LocalSendSnapshot{};
                 g_localSendDragOver = false;
