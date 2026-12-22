@@ -35076,7 +35076,10 @@ class Renderer {
         const LocalSendSnapshot& ls = state.localSend;
         const float w = rect.right - rect.left;
         const float h = rect.bottom - rect.top;
-        if (w < 60.0f || h < 24.0f) return;
+        if (w < 60.0f || h < 24.0f) {
+            localSendTransitioning_ = false;
+            return;
+        }
 
         g_localSendHit.rect = rect;
         g_localSendHit.scale = settings.sizeScale;
@@ -35103,6 +35106,14 @@ class Renderer {
         const bool dragging = g_localSendDragOver.load(std::memory_order_relaxed);
         const auto hoverKind = static_cast<LocalSendHitKind>(g_localSendHoverKind.load(std::memory_order_relaxed));
         const int hoverPeer = g_localSendHoverPeer.load(std::memory_order_relaxed);
+        if (!fresh) {
+            localSendDragMix_ = dragging ? 1.0f : 0.0f;
+            localSendHoverMix_ = (hoverKind != LocalSendHitKind::None) ? 1.0f : 0.0f;
+            if (hoverKind == LocalSendHitKind::None) {
+                localSendLastHoverKind_ = LocalSendHitKind::None;
+                localSendLastHoverPeer_ = -1;
+            }
+        }
         if (hoverKind != LocalSendHitKind::None) {
             localSendLastHoverKind_ = hoverKind;
             localSendLastHoverPeer_ = hoverPeer;
@@ -35116,6 +35127,11 @@ class Renderer {
                  localSendAnimPhase_ == LocalSendPhase::Receiving);
             localSendAnimPhase_ = ls.phase;
             localSendPhaseMix_ = fresh ? 0.0f : 1.0f;
+            if (hoverKind == LocalSendHitKind::None) {
+                localSendHoverMix_ = 0.0f;
+                localSendLastHoverKind_ = LocalSendHitKind::None;
+                localSendLastHoverPeer_ = -1;
+            }
             if (ls.phase == LocalSendPhase::Preparing ||
                 ((ls.phase == LocalSendPhase::Uploading || ls.phase == LocalSendPhase::Receiving) && !wasTransfer)) {
                 localSendProgressVis_ = 0.0f;
