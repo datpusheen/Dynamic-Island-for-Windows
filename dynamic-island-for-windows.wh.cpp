@@ -4851,7 +4851,13 @@ inline RegisterResult PostRegisterRequest(HINTERNET hSession,
         if (!ParseAnnouncementJson(respBody, &parsed, nullptr)) {
             break;
         }
-        if (useHttps && !hasPin) {
+        if (useHttps && hasPin) {
+            // Confirm the response claims the pinned fingerprint so peer A cannot poison peer B.
+            if (ToLowerAscii(parsed.fingerprint) != ToLowerAscii(expectedFingerprint)) {
+                res = RegisterResult::CertMismatch;
+                break;
+            }
+        } else if (useHttps) {
             // Blind discovery scan: only accept peer if TLS cert matches self-reported fingerprint.
             if (!VerifyWinHttpServerCertFingerprint(hRequest, parsed.fingerprint)) {
                 res = RegisterResult::CertMismatch;
@@ -5009,7 +5015,11 @@ class DiscoveryService {
 
         udpSock_ = sock;
         multicastPort_ = targetPort;
-        running_ = true;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            running_ = true;
+            scanRunning_ = false;
+        }
 
         recvThread_ = std::thread([this]() { RecvLoop(); });
         replyThread_ = std::thread([this]() { ReplyLoop(); });
@@ -5017,17 +5027,26 @@ class DiscoveryService {
     }
 
     void Stop() {
+        std::thread scanToJoin;
         {
             std::lock_guard<std::mutex> lock(mu_);
             stopping_.store(true, std::memory_order_release);
+            running_ = false;
+            scanToJoin = std::move(scanThread_);
         }
         replyCv_.notify_all();
         scanCv_.notify_all();
 
-        if (scanThread_.joinable()) {
-            scanThread_.join();
+        {
+            std::lock_guard<std::mutex> joinLock(scanJoinMu_);
+            if (scanToJoin.joinable()) {
+                scanToJoin.join();
+            }
         }
-        scanRunning_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            scanRunning_ = false;
+        }
         if (recvThread_.joinable()) {
             recvThread_.join();
         }
@@ -5042,7 +5061,6 @@ class DiscoveryService {
             WSACleanup();
             wsaStarted_ = false;
         }
-        running_ = false;
     }
 
     void UpdateConfig(const DiscoveryConfig& cfg) {
@@ -5056,18 +5074,31 @@ class DiscoveryService {
 
     void RefreshWithSubnetScan() {
         AnnounceNow();
-        if (!running_ || stopping_.load(std::memory_order_acquire)) return;
-        bool expected = false;
-        if (!scanRunning_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-            return;
+        std::lock_guard<std::mutex> joinLock(scanJoinMu_);
+        std::thread oldScan;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!running_ || stopping_.load(std::memory_order_acquire) || scanRunning_) {
+                return;
+            }
+            oldScan = std::move(scanThread_);
+            scanRunning_ = true;
         }
-        if (scanThread_.joinable()) {
-            scanThread_.join();
+        if (oldScan.joinable()) {
+            oldScan.join();
         }
-        scanThread_ = std::thread([this]() {
-            RunSubnetScanLoop();
-            scanRunning_.store(false, std::memory_order_release);
-        });
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!running_ || stopping_.load(std::memory_order_acquire)) {
+                scanRunning_ = false;
+                return;
+            }
+            scanThread_ = std::thread([this]() {
+                RunSubnetScanLoop();
+                std::lock_guard<std::mutex> doneLock(mu_);
+                scanRunning_ = false;
+            });
+        }
     }
 
     void RecordPeer(const PeerInfo& peer) {
@@ -5333,6 +5364,7 @@ class DiscoveryService {
     }
 
     mutable std::mutex mu_;
+    std::mutex scanJoinMu_;
     std::mutex sendMu_;
     std::condition_variable replyCv_;
     std::condition_variable scanCv_;
@@ -5343,7 +5375,7 @@ class DiscoveryService {
     uint16_t multicastPort_ = kDefaultPort;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> announceRequested_{false};
-    std::atomic<bool> scanRunning_{false};
+    bool scanRunning_ = false;
     bool running_ = false;
     bool wsaStarted_ = false;
     std::thread recvThread_;

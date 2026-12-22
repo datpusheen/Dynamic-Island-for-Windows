@@ -2395,6 +2395,81 @@ bool TestSendClientPinMismatchAndCancel() {
     return ok;
 }
 
+bool TestPostRegisterPinnedResponseFingerprint() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    const uint16_t basePort = FindUnusedPortRange(46200, 12);
+    std::wstring certDir = MakeTempDir(L"reg_pin_fp");
+    if (basePort == 0 || certDir.empty()) {
+        RemoveDirRecursive(certDir);
+        WSACleanup();
+        return false;
+    }
+
+    auto checkImpl = [&]() -> bool {
+        LocalSendCore::CertIdentity cert;
+        CHECK(cert.Initialize(certDir, true) && cert.CertContext() != nullptr);
+
+        const std::string spoofFp =
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        std::atomic<bool> returnSpoof{true};
+
+        LocalSendCore::ServerConfig cfg;
+        cfg.preferredPort = basePort;
+        cfg.encryption = true;
+        cfg.cert = cert.CertContext();
+        cfg.getSelfInfo = [&]() {
+            LocalSendCore::PeerInfo p = MakeTestPeer(
+                "RegPeer", returnSpoof.load() ? spoofFp : cert.Fingerprint(), basePort);
+            p.protocol = "https";
+            return p;
+        };
+
+        LocalSendCore::HttpServer server;
+        CHECK(server.Start(cfg, {}));
+        const uint16_t port = server.BoundPort();
+
+        HINTERNET hSession = WinHttpOpen(L"LocalSendTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        CHECK(hSession != nullptr);
+
+        const std::string reqBody = LocalSendCore::BuildAnnouncementJson(
+            MakeTestPeer("Caller", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 53317),
+            true);
+
+        // 1. Pinned to real TLS cert, but server claims spoofed fingerprint in JSON -> CertMismatch
+        LocalSendCore::PeerInfo outPeer;
+        outPeer.alias = "untouched";
+        const auto badRes = LocalSendCore::detail::PostRegisterRequest(
+            hSession, "127.0.0.1", port, true, cert.Fingerprint(), reqBody, 3000, 3000, &outPeer);
+        CHECK(badRes == LocalSendCore::detail::RegisterResult::CertMismatch);
+        CHECK(outPeer.alias == "untouched");
+
+        // 2. Same cert, server reports matching fingerprint (uppercase pin) -> Ok
+        returnSpoof.store(false);
+        std::string upperPin = cert.Fingerprint();
+        for (char& c : upperPin) {
+            if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+        }
+        const auto okRes = LocalSendCore::detail::PostRegisterRequest(
+            hSession, "127.0.0.1", port, true, upperPin, reqBody, 3000, 3000, &outPeer);
+        CHECK(okRes == LocalSendCore::detail::RegisterResult::Ok);
+        CHECK(outPeer.alias == "RegPeer");
+        CHECK(outPeer.fingerprint == cert.Fingerprint());
+
+        WinHttpCloseHandle(hSession);
+        server.Stop();
+        cert.Shutdown();
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    RemoveDirRecursive(certDir);
+    WSACleanup();
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2420,6 +2495,7 @@ int main() {
     RunTest("DiscoveryServiceSendOnlyAndMulticastResilience", TestDiscoveryServiceSendOnlyAndMulticastResilience);
     RunTest("SendClientHttpsFlows", TestSendClientHttpsFlows);
     RunTest("SendClientPinMismatchAndCancel", TestSendClientPinMismatchAndCancel);
+    RunTest("PostRegisterPinnedResponseFingerprint", TestPostRegisterPinnedResponseFingerprint);
 
     std::cout << g_passed << "/" << (g_passed + g_failed) << " passed\n";
     return g_failed == 0 ? 0 : 1;
