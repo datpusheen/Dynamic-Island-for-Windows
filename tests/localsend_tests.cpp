@@ -480,6 +480,379 @@ bool TestFormattingAndMime() {
     return true;
 }
 
+bool IsLowerHex64(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (char c : s) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool TestSha256AndRandomHex() {
+    const std::string emptyHex = LocalSendCore::Sha256Hex(reinterpret_cast<const uint8_t*>(""), 0);
+    CHECK(emptyHex == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(LocalSendCore::Sha256Hex(nullptr, 0) == emptyHex);
+
+    const std::string abc = "abc";
+    const std::string abcHex =
+        LocalSendCore::Sha256Hex(reinterpret_cast<const uint8_t*>(abc.data()), abc.size());
+    CHECK(abcHex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    // Streaming Sha256Hasher across arbitrary chunk sizes matches one-shot Sha256Hex
+    std::vector<uint8_t> data(131072);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<uint8_t>((i * 73 + (i >> 7) * 19 + 11) & 0xFF);
+    }
+    const std::string expected = LocalSendCore::Sha256Hex(data.data(), data.size());
+    CHECK(IsLowerHex64(expected));
+
+    const size_t chunkSizes[] = {0, 1, 7, 63, 64, 65, 513, 4096, 16384, 3333};
+    LocalSendCore::Sha256Hasher hasher;
+    CHECK(hasher.Init());
+    size_t pos = 0;
+    size_t step = 0;
+    while (pos < data.size()) {
+        const size_t chunk = std::min(chunkSizes[step % (sizeof(chunkSizes) / sizeof(chunkSizes[0]))],
+                                      data.size() - pos);
+        ++step;
+        CHECK(hasher.Update(chunk == 0 ? nullptr : data.data() + pos, chunk));
+        pos += chunk;
+    }
+    std::string streamHex;
+    CHECK(hasher.FinishHex(&streamHex));
+    CHECK(streamHex == expected);
+
+    // RandomHex
+    CHECK(LocalSendCore::RandomHex(0).empty());
+    const std::string r1 = LocalSendCore::RandomHex(32);
+    const std::string r2 = LocalSendCore::RandomHex(32);
+    CHECK(IsLowerHex64(r1));
+    CHECK(IsLowerHex64(r2));
+    CHECK(r1 != r2);
+    return true;
+}
+
+bool TestCertIdentityPersistence() {
+    std::wstring dirTls = MakeTempDir(L"cert_tls");
+    std::wstring dirPlain = MakeTempDir(L"cert_plain");
+    CHECK(!dirTls.empty() && !dirPlain.empty());
+
+    auto checkImpl = [&]() -> bool {
+        // 1. HTTPS persisted cert
+        std::string firstFp;
+        {
+            LocalSendCore::CertIdentity id;
+            CHECK(id.Initialize(dirTls, true));
+            CHECK(id.CertContext() != nullptr);
+            CHECK(IsLowerHex64(id.Fingerprint()));
+            const std::string computed = LocalSendCore::Sha256Hex(
+                id.CertContext()->pbCertEncoded, id.CertContext()->cbCertEncoded);
+            CHECK(id.Fingerprint() == computed);
+            firstFp = id.Fingerprint();
+            id.Shutdown();
+            CHECK(id.CertContext() == nullptr);
+        }
+
+        // 2. Reload yields exact same fingerprint
+        {
+            LocalSendCore::CertIdentity id;
+            CHECK(id.Initialize(dirTls, true));
+            CHECK(id.CertContext() != nullptr);
+            CHECK(id.Fingerprint() == firstFp);
+            id.Shutdown();
+        }
+
+        // 3. Corrupt persisted DPAPI PFX blob -> regenerates cleanly
+        const std::wstring dpapiPath = dirTls + L"\\localsend-cert.dpapi";
+        CHECK(GetFileAttributesW(dpapiPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+        CHECK(WriteBytesFile(dpapiPath, "corrupted-dpapi-pfx-payload-1234567890"));
+        std::string regenFp;
+        {
+            LocalSendCore::CertIdentity id;
+            CHECK(id.Initialize(dirTls, true));
+            CHECK(id.CertContext() != nullptr);
+            CHECK(IsLowerHex64(id.Fingerprint()));
+            const std::string computed = LocalSendCore::Sha256Hex(
+                id.CertContext()->pbCertEncoded, id.CertContext()->cbCertEncoded);
+            CHECK(id.Fingerprint() == computed);
+            CHECK(id.Fingerprint() != firstFp);
+            regenFp = id.Fingerprint();
+            id.Shutdown();
+        }
+        // Reload after regeneration persists the new cert
+        {
+            LocalSendCore::CertIdentity id;
+            CHECK(id.Initialize(dirTls, true));
+            CHECK(id.Fingerprint() == regenFp);
+            id.Shutdown();
+        }
+
+        // 4. HTTP (encryptionEnabled = false) persists random 64-char hex ID
+        std::string plainFp;
+        {
+            LocalSendCore::CertIdentity id;
+            CHECK(id.Initialize(dirPlain, false));
+            CHECK(id.CertContext() == nullptr);
+            CHECK(IsLowerHex64(id.Fingerprint()));
+            plainFp = id.Fingerprint();
+            id.Shutdown();
+        }
+        const std::wstring idPath = dirPlain + L"\\localsend-id.txt";
+        CHECK(GetFileAttributesW(idPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+        {
+            LocalSendCore::CertIdentity id;
+            CHECK(id.Initialize(dirPlain, false));
+            CHECK(id.CertContext() == nullptr);
+            CHECK(id.Fingerprint() == plainFp);
+            id.Shutdown();
+        }
+        return true;
+    };
+
+    bool ok = checkImpl();
+    RemoveDirRecursive(dirTls);
+    RemoveDirRecursive(dirPlain);
+    return ok;
+}
+
+bool TestSchannelWinHttpLoopback128KB() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    std::wstring tempDir = MakeTempDir(L"tls_loopback");
+    if (tempDir.empty()) {
+        WSACleanup();
+        return false;
+    }
+
+    auto cleanupDirsAndWsa = [&]() {
+        RemoveDirRecursive(tempDir);
+        WSACleanup();
+    };
+
+    LocalSendCore::CertIdentity cert;
+    if (!cert.Initialize(tempDir, true) || !cert.CertContext()) {
+        std::cerr << "  CertIdentity::Initialize failed in loopback test\n";
+        cert.Shutdown();
+        cleanupDirsAndWsa();
+        return false;
+    }
+
+    SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listenSock == INVALID_SOCKET) {
+        cert.Shutdown();
+        cleanupDirsAndWsa();
+        return false;
+    }
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(listenSock, 1) != 0) {
+        closesocket(listenSock);
+        cert.Shutdown();
+        cleanupDirsAndWsa();
+        return false;
+    }
+
+    int addrLen = sizeof(addr);
+    if (getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) != 0) {
+        closesocket(listenSock);
+        cert.Shutdown();
+        cleanupDirsAndWsa();
+        return false;
+    }
+    const INTERNET_PORT port = static_cast<INTERNET_PORT>(ntohs(addr.sin_port));
+
+    constexpr size_t kPayloadSize = 128 * 1024;
+    std::vector<uint8_t> payload(kPayloadSize);
+    for (size_t i = 0; i < kPayloadSize; ++i) {
+        payload[i] = static_cast<uint8_t>((i * 131 + (i >> 8) * 17 + 3) & 0xFF);
+    }
+
+    std::atomic<bool> serverOk{false};
+    std::string serverErr;
+    std::thread serverThread([&]() {
+        SOCKET clientSock = accept(listenSock, nullptr, nullptr);
+        if (clientSock == INVALID_SOCKET) {
+            serverErr = "accept failed";
+            return;
+        }
+        LocalSendCore::SchannelSession tls;
+        if (!tls.AcceptHandshake(clientSock, cert.CertContext(), 10000)) {
+            serverErr = "AcceptHandshake failed";
+            closesocket(clientSock);
+            return;
+        }
+
+        // Read HTTP headers + body in odd-sized chunks to exercise leftover & SECBUFFER_EXTRA paths.
+        std::string headAndExtra;
+        size_t headerEnd = std::string::npos;
+        uint8_t buf[1023];
+        while (headerEnd == std::string::npos && headAndExtra.size() < 65536) {
+            int n = tls.Read(buf, int(sizeof(buf)));
+            if (n <= 0) {
+                serverErr = "Read failed while reading headers";
+                tls.Shutdown();
+                closesocket(clientSock);
+                return;
+            }
+            headAndExtra.append(reinterpret_cast<const char*>(buf), size_t(n));
+            headerEnd = headAndExtra.find("\r\n\r\n");
+        }
+        if (headerEnd == std::string::npos) {
+            serverErr = "Header terminator not found";
+            tls.Shutdown();
+            closesocket(clientSock);
+            return;
+        }
+
+        LocalSendCore::HttpRequestHead head;
+        if (!LocalSendCore::ParseHttpRequestHead(headAndExtra.substr(0, headerEnd + 4), &head) ||
+            head.method != "POST" || !head.hasContentLength || head.contentLength != kPayloadSize) {
+            serverErr = "Invalid HTTP request head";
+            tls.Shutdown();
+            closesocket(clientSock);
+            return;
+        }
+
+        std::vector<uint8_t> body;
+        body.reserve(kPayloadSize);
+        const size_t already = headAndExtra.size() - (headerEnd + 4);
+        if (already > 0) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(headAndExtra.data() + headerEnd + 4);
+            body.insert(body.end(), p, p + std::min(already, kPayloadSize));
+        }
+        while (body.size() < kPayloadSize) {
+            int n = tls.Read(buf, int(sizeof(buf)));
+            if (n <= 0) {
+                serverErr = "Read failed while reading body";
+                tls.Shutdown();
+                closesocket(clientSock);
+                return;
+            }
+            const size_t take = std::min(size_t(n), kPayloadSize - body.size());
+            body.insert(body.end(), buf, buf + take);
+        }
+
+        if (body != payload) {
+            serverErr = "Server received corrupted payload";
+            tls.Shutdown();
+            closesocket(clientSock);
+            return;
+        }
+
+        const std::string respHead =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\n"
+            "Connection: close\r\n\r\n";
+        if (!tls.WriteAll(reinterpret_cast<const uint8_t*>(respHead.data()), respHead.size()) ||
+            !tls.WriteAll(body.data(), body.size())) {
+            serverErr = "WriteAll failed";
+            tls.Shutdown();
+            closesocket(clientSock);
+            return;
+        }
+
+        tls.Shutdown();
+        closesocket(clientSock);
+        serverOk.store(true);
+    });
+
+    bool clientOk = false;
+    HINTERNET hSession = nullptr;
+    HINTERNET hConnect = nullptr;
+    HINTERNET hRequest = nullptr;
+    do {
+        hSession = WinHttpOpen(L"LocalSendTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!hSession) break;
+        WinHttpSetTimeouts(hSession, 10000, 10000, 10000, 10000);
+
+        hConnect = WinHttpConnect(hSession, L"127.0.0.1", port, 0);
+        if (!hConnect) break;
+
+        hRequest = WinHttpOpenRequest(hConnect, L"POST", L"/echo", nullptr, WINHTTP_NO_REFERER,
+                                      WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (!hRequest) break;
+
+        DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                         SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+        if (!WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags))) {
+            break;
+        }
+
+        if (!WinHttpSendRequest(hRequest, L"Content-Type: application/octet-stream\r\n", DWORD(-1),
+                                payload.data(), DWORD(payload.size()), DWORD(payload.size()), 0)) {
+            break;
+        }
+        if (!WinHttpReceiveResponse(hRequest, nullptr)) {
+            break;
+        }
+
+        // Verify fingerprint (exact, uppercase, and tampered)
+        if (!LocalSendCore::VerifyWinHttpServerCertFingerprint(hRequest, cert.Fingerprint())) {
+            std::cerr << "  VerifyWinHttpServerCertFingerprint failed for matching fingerprint\n";
+            break;
+        }
+        std::string upperFp = cert.Fingerprint();
+        for (char& c : upperFp) {
+            if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+        }
+        if (!LocalSendCore::VerifyWinHttpServerCertFingerprint(hRequest, upperFp)) {
+            std::cerr << "  VerifyWinHttpServerCertFingerprint failed for uppercase fingerprint\n";
+            break;
+        }
+        std::string badFp = cert.Fingerprint();
+        badFp[0] = (badFp[0] == '0') ? '1' : '0';
+        if (LocalSendCore::VerifyWinHttpServerCertFingerprint(hRequest, badFp)) {
+            std::cerr << "  VerifyWinHttpServerCertFingerprint accepted tampered fingerprint\n";
+            break;
+        }
+
+        std::vector<uint8_t> received;
+        received.reserve(kPayloadSize);
+        uint8_t chunk[8192];
+        DWORD readBytes = 0;
+        bool readFailed = false;
+        for (;;) {
+            readBytes = 0;
+            if (!WinHttpReadData(hRequest, chunk, sizeof(chunk), &readBytes)) {
+                readFailed = true;
+                break;
+            }
+            if (readBytes == 0) break;
+            received.insert(received.end(), chunk, chunk + readBytes);
+        }
+        if (readFailed || received != payload) {
+            std::cerr << "  Echo payload mismatch: received=" << received.size()
+                      << " expected=" << kPayloadSize << " readFailed=" << readFailed << "\n";
+            break;
+        }
+        clientOk = true;
+    } while (false);
+
+    if (hRequest) WinHttpCloseHandle(hRequest);
+    if (hConnect) WinHttpCloseHandle(hConnect);
+    if (hSession) WinHttpCloseHandle(hSession);
+
+    closesocket(listenSock);
+    serverThread.join();
+    cert.Shutdown();
+    cleanupDirsAndWsa();
+
+    if (!serverOk.load() && !serverErr.empty()) {
+        std::cerr << "  Server error: " << serverErr << "\n";
+    }
+    CHECK(serverOk.load());
+    CHECK(clientOk);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -492,6 +865,9 @@ int main() {
     RunTest("ChunkedBodyDecoder", TestChunkedBodyDecoder);
     RunTest("CollectDropPayload", TestCollectDropPayload);
     RunTest("FormattingAndMime", TestFormattingAndMime);
+    RunTest("Sha256AndRandomHex", TestSha256AndRandomHex);
+    RunTest("CertIdentityPersistence", TestCertIdentityPersistence);
+    RunTest("SchannelWinHttpLoopback128KB", TestSchannelWinHttpLoopback128KB);
 
     std::cout << g_passed << "/" << (g_passed + g_failed) << " passed\n";
     return g_failed == 0 ? 0 : 1;

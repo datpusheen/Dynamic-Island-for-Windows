@@ -110,7 +110,7 @@ $headerText = ($headerLines -join "`r`n") + "`r`n"
 
 [System.IO.File]::WriteAllText($OutHeader, $headerText, [System.Text.UTF8Encoding]::new($false))
 
-& $Compiler -std=c++23 -Wall -Wextra -static -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DSECURITY_WIN32 -lws2_32 -liphlpapi -lwinhttp -lcrypt32 -lsecur32 -lncrypt -lbcrypt -lshell32 -o $OutExe $TestSrc
+& $Compiler -std=c++23 -Wall -Wextra -static -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DSECURITY_WIN32 -o $OutExe $TestSrc -lws2_32 -liphlpapi -lwinhttp -lcrypt32 -lsecur32 -lncrypt -lbcrypt -lshell32
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

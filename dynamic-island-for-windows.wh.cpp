@@ -790,6 +790,17 @@ We love community contributions! To ensure high-quality updates, please follow t
 #include <uiautomation.h>
 #include <winhttp.h>
 #include <wincrypt.h>
+#ifndef SECURITY_WIN32
+#define SECURITY_WIN32
+#endif
+// MinGW-w64 devicetopology.h (ConnectorType::Network) collides with ntsecapi.h
+// (_SECURITY_LOGON_TYPE::Network) pulled in by security.h -> sspi.h.
+#define Network MinGW_SecurityLogonType_Network
+#include <security.h>
+#undef Network
+#include <schannel.h>
+#include <ncrypt.h>
+#include <bcrypt.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <tlhelp32.h>
@@ -1933,6 +1944,1060 @@ inline std::wstring FormatSpeed(double bytesPerSec) {
         swprintf_s(buf, L"%.1f %s", v, kUnits[unit]);
     }
     return buf;
+}
+
+namespace detail {
+
+inline std::string BytesToLowerHex(const uint8_t* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        out.push_back(kHex[(data[i] >> 4) & 0xF]);
+        out.push_back(kHex[data[i] & 0xF]);
+    }
+    return out;
+}
+
+inline bool IsHexOfLength(std::string_view s, size_t expectedLen) {
+    if (s.size() != expectedLen) return false;
+    for (char c : s) {
+        if (HexDigit(c) < 0) return false;
+    }
+    return true;
+}
+
+inline void EnsureDirExists(const std::wstring& dir) {
+    if (dir.empty()) return;
+    DWORD attrs = GetFileAttributesW(dir.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return;
+    }
+    const size_t slash = dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 0) {
+        const std::wstring parent = dir.substr(0, slash);
+        if (parent != dir && !(parent.size() == 2 && parent[1] == L':')) {
+            EnsureDirExists(parent);
+        }
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+}
+
+inline bool ReadAllFileBytes(const std::wstring& path, std::vector<uint8_t>* out, size_t maxBytes) {
+    if (!out) return false;
+    out->clear();
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || static_cast<uint64_t>(sz.QuadPart) > maxBytes) {
+        CloseHandle(h);
+        return false;
+    }
+    out->resize(static_cast<size_t>(sz.QuadPart));
+    size_t offset = 0;
+    while (offset < out->size()) {
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(out->size() - offset, 0x40000000u));
+        DWORD got = 0;
+        if (!ReadFile(h, out->data() + offset, want, &got, nullptr) || got == 0) {
+            CloseHandle(h);
+            out->clear();
+            return false;
+        }
+        offset += got;
+    }
+    CloseHandle(h);
+    return true;
+}
+
+inline bool WriteAllFileBytesAtomic(const std::wstring& path, const uint8_t* data, size_t len) {
+    const std::wstring tmpPath = path + L".tmp";
+    HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    size_t offset = 0;
+    bool ok = true;
+    while (offset < len) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, 0x40000000u));
+        DWORD written = 0;
+        if (!WriteFile(h, data + offset, chunk, &written, nullptr) || written != chunk) {
+            ok = false;
+            break;
+        }
+        offset += written;
+    }
+    if (ok) FlushFileBuffers(h);
+    CloseHandle(h);
+    if (!ok) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+inline void DeleteCertKeyContainer(PCCERT_CONTEXT cert) {
+    if (!cert) return;
+    DWORD cb = 0;
+    if (!CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, nullptr, &cb) || cb == 0) {
+        return;
+    }
+    std::vector<uint8_t> buf(cb);
+    if (!CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, buf.data(), &cb)) {
+        return;
+    }
+    auto* info = reinterpret_cast<CRYPT_KEY_PROV_INFO*>(buf.data());
+    if (!info->pwszContainerName || !info->pwszContainerName[0]) {
+        return;
+    }
+    if (info->dwProvType == 0) {
+        NCRYPT_PROV_HANDLE hProv = 0;
+        if (NCryptOpenStorageProvider(&hProv,
+                                      info->pwszProvName ? info->pwszProvName : MS_KEY_STORAGE_PROVIDER,
+                                      0) == ERROR_SUCCESS) {
+            NCRYPT_KEY_HANDLE hKey = 0;
+            const DWORD flags = (info->dwFlags & CRYPT_MACHINE_KEYSET) ? NCRYPT_MACHINE_KEY_FLAG : 0;
+            if (NCryptOpenKey(hProv, &hKey, info->pwszContainerName, info->dwKeySpec, flags) == ERROR_SUCCESS) {
+                if (NCryptDeleteKey(hKey, 0) != ERROR_SUCCESS) {
+                    NCryptFreeObject(hKey);
+                }
+            }
+            NCryptFreeObject(hProv);
+        }
+    } else {
+        HCRYPTPROV hProv = 0;
+        const DWORD flags = CRYPT_DELETEKEYSET | (info->dwFlags & CRYPT_MACHINE_KEYSET);
+        CryptAcquireContextW(&hProv, info->pwszContainerName, info->pwszProvName, info->dwProvType, flags);
+    }
+}
+
+inline bool IsCertValidForUse(PCCERT_CONTEXT cert) {
+    if (!cert || !cert->pCertInfo || !cert->pbCertEncoded || cert->cbCertEncoded == 0) {
+        return false;
+    }
+    DWORD cb = 0;
+    if (!CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, nullptr, &cb) || cb == 0) {
+        return false;
+    }
+    FILETIME nowFt{};
+    GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER threshold{};
+    threshold.LowPart = nowFt.dwLowDateTime;
+    threshold.HighPart = nowFt.dwHighDateTime;
+    threshold.QuadPart += 24ULL * 60ULL * 60ULL * 10000000ULL;
+    FILETIME thresholdFt{};
+    thresholdFt.dwLowDateTime = threshold.LowPart;
+    thresholdFt.dwHighDateTime = threshold.HighPart;
+    if (CompareFileTime(&thresholdFt, &cert->pCertInfo->NotAfter) >= 0) {
+        return false;
+    }
+    return true;
+}
+
+inline bool ExportStoreToPfx(HCERTSTORE store, std::vector<uint8_t>* out) {
+    if (!store || !out) return false;
+    out->clear();
+    CRYPT_DATA_BLOB pfxBlob{};
+    const DWORD flags = EXPORT_PRIVATE_KEYS | REPORT_NO_PRIVATE_KEY;
+    if (!PFXExportCertStoreEx(store, &pfxBlob, L"", nullptr, flags) || pfxBlob.cbData == 0) {
+        return false;
+    }
+    out->resize(pfxBlob.cbData);
+    pfxBlob.pbData = out->data();
+    if (!PFXExportCertStoreEx(store, &pfxBlob, L"", nullptr, flags)) {
+        SecureZeroMemory(out->data(), out->size());
+        out->clear();
+        return false;
+    }
+    out->resize(pfxBlob.cbData);
+    return true;
+}
+
+inline bool ImportCertFromPfx(const uint8_t* data, size_t len, HCERTSTORE* outStore, PCCERT_CONTEXT* outCert) {
+    if (!data || len == 0 || len > UINT32_MAX || !outStore || !outCert) return false;
+    *outStore = nullptr;
+    *outCert = nullptr;
+
+    CRYPT_DATA_BLOB blob{};
+    blob.cbData = static_cast<DWORD>(len);
+    blob.pbData = const_cast<BYTE*>(data);
+
+    HCERTSTORE store = PFXImportCertStore(&blob, L"", CRYPT_USER_KEYSET | CRYPT_EXPORTABLE);
+    if (!store) {
+        store = PFXImportCertStore(&blob, L"", CRYPT_MACHINE_KEYSET | CRYPT_EXPORTABLE);
+    }
+    if (!store) return false;
+
+    PCCERT_CONTEXT chosen = nullptr;
+    PCCERT_CONTEXT cursor = nullptr;
+    while ((cursor = CertEnumCertificatesInStore(store, cursor)) != nullptr) {
+        DWORD cb = 0;
+        if (CertGetCertificateContextProperty(cursor, CERT_KEY_PROV_INFO_PROP_ID, nullptr, &cb) && cb > 0) {
+            if (!chosen && IsCertValidForUse(cursor)) {
+                chosen = CertDuplicateCertificateContext(cursor);
+            } else if (!chosen) {
+                // Clean up key container for expired or unusable imported cert.
+                DeleteCertKeyContainer(cursor);
+            }
+        }
+    }
+    if (!chosen) {
+        CertCloseStore(store, 0);
+        return false;
+    }
+    *outStore = store;
+    *outCert = chosen;
+    return true;
+}
+
+inline bool AddExtensionEncoded(std::vector<CERT_EXTENSION>* exts,
+                                std::vector<BYTE*>* allocs,
+                                LPCSTR oid,
+                                BOOL critical,
+                                LPCSTR structType,
+                                const void* pvStructInfo) {
+    BYTE* encoded = nullptr;
+    DWORD cb = 0;
+    if (!CryptEncodeObjectEx(X509_ASN_ENCODING, structType, pvStructInfo,
+                             CRYPT_ENCODE_ALLOC_FLAG, nullptr, &encoded, &cb)) {
+        return false;
+    }
+    allocs->push_back(encoded);
+    CERT_EXTENSION ext{};
+    ext.pszObjId = const_cast<LPSTR>(oid);
+    ext.fCritical = critical;
+    ext.Value.cbData = cb;
+    ext.Value.pbData = encoded;
+    exts->push_back(ext);
+    return true;
+}
+
+inline bool RemainingMsPositive(std::chrono::steady_clock::time_point deadline, int* outMs) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+        if (outMs) *outMs = 0;
+        return false;
+    }
+    const auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    if (outMs) *outMs = diff > INT_MAX ? INT_MAX : static_cast<int>(std::max<int64_t>(1, diff));
+    return true;
+}
+
+inline int WaitSocketReady(SOCKET sock, bool forWrite, std::chrono::steady_clock::time_point deadline) {
+    for (;;) {
+        int remMs = 0;
+        if (!RemainingMsPositive(deadline, &remMs)) return 0;
+        fd_set fds{};
+        FD_ZERO(&fds);
+        FD_SET(sock, &fds);
+        timeval tv{};
+        tv.tv_sec = remMs / 1000;
+        tv.tv_usec = (remMs % 1000) * 1000;
+        const int r = select(0, forWrite ? nullptr : &fds, forWrite ? &fds : nullptr, nullptr, &tv);
+        if (r < 0) {
+            if (WSAGetLastError() == WSAEINTR) continue;
+            return -1;
+        }
+        return r;
+    }
+}
+
+inline bool SendAllRaw(SOCKET sock,
+                       const uint8_t* data,
+                       size_t len,
+                       std::chrono::steady_clock::time_point deadline) {
+    size_t sent = 0;
+    while (sent < len) {
+        const int ready = WaitSocketReady(sock, true, deadline);
+        if (ready <= 0) return false;
+        const int chunk = static_cast<int>(std::min<size_t>(len - sent, 65536));
+        const int n = send(sock, reinterpret_cast<const char*>(data + sent), chunk, 0);
+        if (n < 0) {
+            if (WSAGetLastError() == WSAEINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+inline int RecvSomeRaw(SOCKET sock,
+                       uint8_t* out,
+                       int cap,
+                       std::chrono::steady_clock::time_point deadline) {
+    for (;;) {
+        const int ready = WaitSocketReady(sock, false, deadline);
+        if (ready <= 0) return -1;
+        const int n = recv(sock, reinterpret_cast<char*>(out), cap, 0);
+        if (n < 0 && WSAGetLastError() == WSAEINTR) continue;
+        return n;
+    }
+}
+
+} // namespace detail
+
+class Sha256Hasher {
+   public:
+    Sha256Hasher() = default;
+    ~Sha256Hasher() { Reset(); }
+    Sha256Hasher(const Sha256Hasher&) = delete;
+    Sha256Hasher& operator=(const Sha256Hasher&) = delete;
+
+    Sha256Hasher(Sha256Hasher&& other) noexcept : alg_(other.alg_), hash_(other.hash_) {
+        other.alg_ = nullptr;
+        other.hash_ = nullptr;
+    }
+
+    Sha256Hasher& operator=(Sha256Hasher&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            alg_ = other.alg_;
+            hash_ = other.hash_;
+            other.alg_ = nullptr;
+            other.hash_ = nullptr;
+        }
+        return *this;
+    }
+
+    bool Init() {
+        Reset();
+        if (BCryptOpenAlgorithmProvider(&alg_, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) {
+            alg_ = nullptr;
+            return false;
+        }
+        if (BCryptCreateHash(alg_, &hash_, nullptr, 0, nullptr, 0, 0) != 0) {
+            Reset();
+            return false;
+        }
+        return true;
+    }
+
+    bool Update(const uint8_t* data, size_t len) {
+        if (!hash_) return false;
+        if (len == 0) return true;
+        if (!data) return false;
+        size_t offset = 0;
+        while (offset < len) {
+            const ULONG chunk = static_cast<ULONG>(std::min<size_t>(len - offset, 0x40000000u));
+            if (BCryptHashData(hash_, const_cast<PUCHAR>(data + offset), chunk, 0) != 0) {
+                return false;
+            }
+            offset += chunk;
+        }
+        return true;
+    }
+
+    bool FinishHex(std::string* outHex) {
+        if (!hash_ || !outHex) return false;
+        uint8_t digest[32] = {};
+        const NTSTATUS st = BCryptFinishHash(hash_, digest, sizeof(digest), 0);
+        Reset();
+        if (st != 0) return false;
+        *outHex = detail::BytesToLowerHex(digest, sizeof(digest));
+        return true;
+    }
+
+   private:
+    void Reset() {
+        if (hash_) {
+            BCryptDestroyHash(hash_);
+            hash_ = nullptr;
+        }
+        if (alg_) {
+            BCryptCloseAlgorithmProvider(alg_, 0);
+            alg_ = nullptr;
+        }
+    }
+
+    BCRYPT_ALG_HANDLE alg_ = nullptr;
+    BCRYPT_HASH_HANDLE hash_ = nullptr;
+};
+
+inline std::string Sha256Hex(const uint8_t* data, size_t len) {
+    if (len > 0 && !data) return std::string();
+    Sha256Hasher hasher;
+    if (!hasher.Init()) return std::string();
+    if (!hasher.Update(data, len)) return std::string();
+    std::string hex;
+    if (!hasher.FinishHex(&hex)) return std::string();
+    return hex;
+}
+
+inline std::string RandomHex(size_t byteCount) {
+    if (byteCount == 0) return std::string();
+    std::vector<uint8_t> buf(byteCount);
+    size_t offset = 0;
+    while (offset < byteCount) {
+        const ULONG chunk = static_cast<ULONG>(std::min<size_t>(byteCount - offset, 0x40000000u));
+        if (BCryptGenRandom(nullptr, buf.data() + offset, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            return std::string();
+        }
+        offset += chunk;
+    }
+    return detail::BytesToLowerHex(buf.data(), buf.size());
+}
+
+namespace detail {
+
+inline bool GenerateSelfSignedPfxAndStore(HCERTSTORE* outStore,
+                                          PCCERT_CONTEXT* outCert,
+                                          std::vector<uint8_t>* outPfx) {
+    if (!outStore || !outCert || !outPfx) return false;
+    *outStore = nullptr;
+    *outCert = nullptr;
+    outPfx->clear();
+
+    const std::string randSuffix = RandomHex(16);
+    if (randSuffix.empty()) return false;
+    const std::wstring containerName = L"DynamicIsland-LocalSend-" + SharedJson::FromUtf8(randSuffix);
+
+    NCRYPT_PROV_HANDLE hProv = 0;
+    NCRYPT_KEY_HANDLE hKey = 0;
+    bool keyCreated = false;
+    std::vector<BYTE> subjectBytes;
+    std::vector<BYTE*> extAllocs;
+    std::vector<CERT_EXTENSION> exts;
+    PCCERT_CONTEXT createdCert = nullptr;
+    HCERTSTORE store = nullptr;
+    PCCERT_CONTEXT storedCert = nullptr;
+    bool ok = false;
+
+    do {
+        if (NCryptOpenStorageProvider(&hProv, MS_KEY_STORAGE_PROVIDER, 0) != ERROR_SUCCESS) break;
+        if (NCryptCreatePersistedKey(hProv, &hKey, BCRYPT_RSA_ALGORITHM, containerName.c_str(), 0, 0) !=
+            ERROR_SUCCESS) {
+            break;
+        }
+        keyCreated = true;
+
+        DWORD keyLen = 2048;
+        if (NCryptSetProperty(hKey, NCRYPT_LENGTH_PROPERTY, reinterpret_cast<PBYTE>(&keyLen),
+                              sizeof(keyLen), 0) != ERROR_SUCCESS) {
+            break;
+        }
+        DWORD exportPolicy = NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG;
+        if (NCryptSetProperty(hKey, NCRYPT_EXPORT_POLICY_PROPERTY, reinterpret_cast<PBYTE>(&exportPolicy),
+                              sizeof(exportPolicy), 0) != ERROR_SUCCESS) {
+            break;
+        }
+        if (NCryptFinalizeKey(hKey, 0) != ERROR_SUCCESS) break;
+
+        DWORD subjectCb = 0;
+        const wchar_t* subjectStr = L"CN=LocalSend User";
+        if (!CertStrToNameW(X509_ASN_ENCODING, subjectStr, CERT_X500_NAME_STR, nullptr,
+                            nullptr, &subjectCb, nullptr) ||
+            subjectCb == 0) {
+            break;
+        }
+        subjectBytes.resize(subjectCb);
+        if (!CertStrToNameW(X509_ASN_ENCODING, subjectStr, CERT_X500_NAME_STR, nullptr,
+                            subjectBytes.data(), &subjectCb, nullptr)) {
+            break;
+        }
+        CERT_NAME_BLOB subjectBlob{subjectCb, subjectBytes.data()};
+
+        CERT_BASIC_CONSTRAINTS2_INFO bc{};
+        bc.fCA = FALSE;
+        if (!AddExtensionEncoded(&exts, &extAllocs, szOID_BASIC_CONSTRAINTS2, TRUE,
+                                 szOID_BASIC_CONSTRAINTS2, &bc)) {
+            break;
+        }
+        BYTE kuBytes[1] = {CERT_DIGITAL_SIGNATURE_KEY_USAGE | CERT_KEY_ENCIPHERMENT_KEY_USAGE};
+        CRYPT_BIT_BLOB kuBlob{1, kuBytes, 0};
+        if (!AddExtensionEncoded(&exts, &extAllocs, szOID_KEY_USAGE, TRUE, szOID_KEY_USAGE, &kuBlob)) {
+            break;
+        }
+        LPSTR ekuOids[2] = {const_cast<LPSTR>(szOID_PKIX_KP_SERVER_AUTH),
+                            const_cast<LPSTR>(szOID_PKIX_KP_CLIENT_AUTH)};
+        CERT_ENHKEY_USAGE eku{2, ekuOids};
+        if (!AddExtensionEncoded(&exts, &extAllocs, szOID_ENHANCED_KEY_USAGE, FALSE,
+                                 szOID_ENHANCED_KEY_USAGE, &eku)) {
+            break;
+        }
+        CERT_EXTENSIONS certExts{static_cast<DWORD>(exts.size()), exts.data()};
+
+        CRYPT_KEY_PROV_INFO kpi{};
+        kpi.pwszContainerName = const_cast<LPWSTR>(containerName.c_str());
+        kpi.pwszProvName = const_cast<LPWSTR>(MS_KEY_STORAGE_PROVIDER);
+        kpi.dwProvType = 0;
+        kpi.dwFlags = 0;
+        kpi.dwKeySpec = 0;
+
+        CRYPT_ALGORITHM_IDENTIFIER sigAlg{};
+        sigAlg.pszObjId = const_cast<LPSTR>(szOID_RSA_SHA256RSA);
+
+        FILETIME nowFt{};
+        GetSystemTimeAsFileTime(&nowFt);
+        ULARGE_INTEGER u{};
+        u.LowPart = nowFt.dwLowDateTime;
+        u.HighPart = nowFt.dwHighDateTime;
+        constexpr uint64_t kTicksPerDay = 24ULL * 60ULL * 60ULL * 10000000ULL;
+        ULARGE_INTEGER startU{ .QuadPart = (u.QuadPart > kTicksPerDay) ? (u.QuadPart - kTicksPerDay) : 0 };
+        ULARGE_INTEGER endU{ .QuadPart = u.QuadPart + 365ULL * kTicksPerDay };
+        FILETIME startFt{startU.LowPart, startU.HighPart};
+        FILETIME endFt{endU.LowPart, endU.HighPart};
+        SYSTEMTIME startSt{};
+        SYSTEMTIME endSt{};
+        FileTimeToSystemTime(&startFt, &startSt);
+        FileTimeToSystemTime(&endFt, &endSt);
+
+        createdCert = CertCreateSelfSignCertificate(static_cast<HCRYPTPROV_OR_NCRYPT_KEY_HANDLE>(hKey),
+                                                    &subjectBlob, 0, &kpi, &sigAlg,
+                                                    &startSt, &endSt, &certExts);
+        if (!createdCert) break;
+
+        // Release creation handle before storing/exporting; CertIdentity::Shutdown deletes container.
+        NCryptFreeObject(hKey);
+        hKey = 0;
+        NCryptFreeObject(hProv);
+        hProv = 0;
+
+        store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, CERT_STORE_CREATE_NEW_FLAG, nullptr);
+        if (!store) break;
+        if (!CertAddCertificateContextToStore(store, createdCert, CERT_STORE_ADD_ALWAYS, &storedCert) ||
+            !storedCert) {
+            break;
+        }
+        CertFreeCertificateContext(createdCert);
+        createdCert = nullptr;
+
+        if (!ExportStoreToPfx(store, outPfx)) break;
+
+        *outStore = store;
+        *outCert = storedCert;
+        store = nullptr;
+        storedCert = nullptr;
+        ok = true;
+    } while (false);
+
+    for (BYTE* p : extAllocs) LocalFree(p);
+    if (createdCert) CertFreeCertificateContext(createdCert);
+    if (storedCert) {
+        DeleteCertKeyContainer(storedCert);
+        CertFreeCertificateContext(storedCert);
+        keyCreated = false;
+    }
+    if (store) CertCloseStore(store, 0);
+    if (hKey) {
+        if (!ok && keyCreated) {
+            if (NCryptDeleteKey(hKey, 0) != ERROR_SUCCESS) NCryptFreeObject(hKey);
+        } else {
+            NCryptFreeObject(hKey);
+        }
+    } else if (!ok && keyCreated && hProv) {
+        NCRYPT_KEY_HANDLE delKey = 0;
+        if (NCryptOpenKey(hProv, &delKey, containerName.c_str(), 0, 0) == ERROR_SUCCESS) {
+            if (NCryptDeleteKey(delKey, 0) != ERROR_SUCCESS) NCryptFreeObject(delKey);
+        }
+    }
+    if (hProv) NCryptFreeObject(hProv);
+    return ok;
+}
+
+} // namespace detail
+
+class CertIdentity {
+   public:
+    CertIdentity() = default;
+    ~CertIdentity() { Shutdown(); }
+    CertIdentity(const CertIdentity&) = delete;
+    CertIdentity& operator=(const CertIdentity&) = delete;
+
+    bool Initialize(const std::wstring& storageDir, bool encryptionEnabled) {
+        Shutdown();
+        if (storageDir.empty()) return false;
+        detail::EnsureDirExists(storageDir);
+
+        std::wstring dir = storageDir;
+        while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) {
+            dir.pop_back();
+        }
+
+        if (!encryptionEnabled) {
+            const std::wstring idPath = dir + L"\\localsend-id.txt";
+            std::vector<uint8_t> raw;
+            if (detail::ReadAllFileBytes(idPath, &raw, 1024) && !raw.empty()) {
+                std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+                size_t b = 0;
+                size_t e = text.size();
+                while (b < e && (text[b] == ' ' || text[b] == '\t' || text[b] == '\r' || text[b] == '\n')) ++b;
+                while (e > b && (text[e - 1] == ' ' || text[e - 1] == '\t' || text[e - 1] == '\r' || text[e - 1] == '\n')) --e;
+                std::string_view trimmed(text.data() + b, e - b);
+                if (detail::IsHexOfLength(trimmed, 64)) {
+                    fingerprint_ = detail::ToLowerAscii(trimmed);
+                    return true;
+                }
+            }
+            const std::string id = RandomHex(32);
+            if (id.size() != 64) return false;
+            if (!detail::WriteAllFileBytesAtomic(idPath,
+                                                 reinterpret_cast<const uint8_t*>(id.data()),
+                                                 id.size())) {
+                return false;
+            }
+            fingerprint_ = id;
+            return true;
+        }
+
+        const std::wstring certPath = dir + L"\\localsend-cert.dpapi";
+        std::vector<uint8_t> protectedBytes;
+        if (detail::ReadAllFileBytes(certPath, &protectedBytes, 1024 * 1024) && !protectedBytes.empty()) {
+            DATA_BLOB inBlob{static_cast<DWORD>(protectedBytes.size()), protectedBytes.data()};
+            DATA_BLOB outBlob{};
+            if (CryptUnprotectData(&inBlob, nullptr, nullptr, nullptr, nullptr,
+                                   CRYPTPROTECT_UI_FORBIDDEN, &outBlob) &&
+                outBlob.pbData && outBlob.cbData > 0) {
+                HCERTSTORE loadedStore = nullptr;
+                PCCERT_CONTEXT loadedCert = nullptr;
+                const bool imported =
+                    detail::ImportCertFromPfx(outBlob.pbData, outBlob.cbData, &loadedStore, &loadedCert);
+                SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+                LocalFree(outBlob.pbData);
+                if (imported && loadedStore && loadedCert) {
+                    const std::string fp =
+                        Sha256Hex(loadedCert->pbCertEncoded, loadedCert->cbCertEncoded);
+                    if (fp.size() == 64) {
+                        store_ = loadedStore;
+                        cert_ = loadedCert;
+                        fingerprint_ = fp;
+                        return true;
+                    }
+                    detail::DeleteCertKeyContainer(loadedCert);
+                    CertFreeCertificateContext(loadedCert);
+                    CertCloseStore(loadedStore, 0);
+                }
+            }
+        }
+
+        HCERTSTORE newStore = nullptr;
+        PCCERT_CONTEXT newCert = nullptr;
+        std::vector<uint8_t> pfxBytes;
+        if (!detail::GenerateSelfSignedPfxAndStore(&newStore, &newCert, &pfxBytes)) {
+            return false;
+        }
+
+        DATA_BLOB pfxBlob{static_cast<DWORD>(pfxBytes.size()), pfxBytes.data()};
+        DATA_BLOB encryptedBlob{};
+        const BOOL protectedOk = CryptProtectData(&pfxBlob, L"LocalSendCert", nullptr, nullptr, nullptr,
+                                                  CRYPTPROTECT_UI_FORBIDDEN, &encryptedBlob);
+        SecureZeroMemory(pfxBytes.data(), pfxBytes.size());
+        pfxBytes.clear();
+        if (!protectedOk || !encryptedBlob.pbData || encryptedBlob.cbData == 0) {
+            detail::DeleteCertKeyContainer(newCert);
+            CertFreeCertificateContext(newCert);
+            CertCloseStore(newStore, 0);
+            return false;
+        }
+
+        const bool wrote = detail::WriteAllFileBytesAtomic(certPath, encryptedBlob.pbData, encryptedBlob.cbData);
+        LocalFree(encryptedBlob.pbData);
+        if (!wrote) {
+            detail::DeleteCertKeyContainer(newCert);
+            CertFreeCertificateContext(newCert);
+            CertCloseStore(newStore, 0);
+            return false;
+        }
+
+        const std::string fp = Sha256Hex(newCert->pbCertEncoded, newCert->cbCertEncoded);
+        if (fp.size() != 64) {
+            detail::DeleteCertKeyContainer(newCert);
+            CertFreeCertificateContext(newCert);
+            CertCloseStore(newStore, 0);
+            return false;
+        }
+        store_ = newStore;
+        cert_ = newCert;
+        fingerprint_ = fp;
+        return true;
+    }
+
+    void Shutdown() {
+        if (cert_) {
+            detail::DeleteCertKeyContainer(cert_);
+            CertFreeCertificateContext(cert_);
+            cert_ = nullptr;
+        }
+        if (store_) {
+            CertCloseStore(store_, 0);
+            store_ = nullptr;
+        }
+        fingerprint_.clear();
+    }
+
+    PCCERT_CONTEXT CertContext() const { return cert_; }
+    const std::string& Fingerprint() const { return fingerprint_; }
+
+   private:
+    HCERTSTORE store_ = nullptr;
+    PCCERT_CONTEXT cert_ = nullptr;
+    std::string fingerprint_;
+};
+
+class SchannelSession {
+   public:
+    SchannelSession() = default;
+    ~SchannelSession() { Shutdown(); }
+    SchannelSession(const SchannelSession&) = delete;
+    SchannelSession& operator=(const SchannelSession&) = delete;
+
+    // Borrows sock and cert; caller retains ownership of both.
+    bool AcceptHandshake(SOCKET sock, PCCERT_CONTEXT cert, int timeoutMs) {
+        Shutdown();
+        if (sock == INVALID_SOCKET || !cert) return false;
+        timeoutMs_ = (timeoutMs > 0) ? timeoutMs : 10000;
+        sock_ = sock;
+
+        SCHANNEL_CRED cred{};
+        cred.dwVersion = SCHANNEL_CRED_VERSION;
+        cred.cCreds = 1;
+        cred.paCred = &cert;
+        cred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_USE_STRONG_CRYPTO;
+        DWORD protocols = SP_PROT_TLS1_2_SERVER;
+#ifdef SP_PROT_TLS1_3_SERVER
+        protocols |= SP_PROT_TLS1_3_SERVER;
+#endif
+        cred.grbitEnabledProtocols = protocols;
+
+        TimeStamp expiry{};
+        SECURITY_STATUS st = AcquireCredentialsHandleW(
+            nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_INBOUND,
+            nullptr, &cred, nullptr, nullptr, &cred_, &expiry);
+        if (st != SEC_E_OK && protocols != SP_PROT_TLS1_2_SERVER) {
+            cred.grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER;
+            st = AcquireCredentialsHandleW(
+                nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_INBOUND,
+                nullptr, &cred, nullptr, nullptr, &cred_, &expiry);
+        }
+        if (st != SEC_E_OK) {
+            Shutdown();
+            return false;
+        }
+        haveCred_ = true;
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs_);
+        if (!RunHandshakeLoop(deadline, true)) {
+            Shutdown();
+            return false;
+        }
+
+        if (QueryContextAttributesW(&ctx_, SECPKG_ATTR_STREAM_SIZES, &streamSizes_) != SEC_E_OK) {
+            Shutdown();
+            return false;
+        }
+        connected_ = true;
+        eof_ = false;
+        return true;
+    }
+
+    int Read(uint8_t* out, int maxBytes) {
+        if (!out || maxBytes <= 0) return -1;
+        if (!connected_) return eof_ ? 0 : -1;
+
+        if (plainOffset_ < plainBuf_.size()) {
+            const size_t avail = plainBuf_.size() - plainOffset_;
+            const size_t copyLen = std::min(avail, static_cast<size_t>(maxBytes));
+            memcpy(out, plainBuf_.data() + plainOffset_, copyLen);
+            plainOffset_ += copyLen;
+            if (plainOffset_ == plainBuf_.size()) {
+                plainBuf_.clear();
+                plainOffset_ = 0;
+            }
+            return static_cast<int>(copyLen);
+        }
+        if (eof_) return 0;
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs_);
+        constexpr size_t kMaxEncBufBytes = 1024 * 1024;
+        uint8_t recvTmp[32768];
+
+        for (;;) {
+            bool needMoreBytes = encBuf_.empty();
+            while (!encBuf_.empty()) {
+                SecBuffer buffers[4]{};
+                buffers[0].BufferType = SECBUFFER_DATA;
+                buffers[0].cbBuffer = static_cast<ULONG>(encBuf_.size());
+                buffers[0].pvBuffer = encBuf_.data();
+                buffers[1].BufferType = SECBUFFER_EMPTY;
+                buffers[2].BufferType = SECBUFFER_EMPTY;
+                buffers[3].BufferType = SECBUFFER_EMPTY;
+
+                SecBufferDesc desc{SECBUFFER_VERSION, 4, buffers};
+                const SECURITY_STATUS st = DecryptMessage(&ctx_, &desc, 0, nullptr);
+                if (st == SEC_E_INCOMPLETE_MESSAGE) {
+                    needMoreBytes = true;
+                    break;
+                }
+                if (st == SEC_I_CONTEXT_EXPIRED) {
+                    encBuf_.clear();
+                    eof_ = true;
+                    return 0;
+                }
+                if (st == SEC_I_RENEGOTIATE) {
+                    ShiftExtraBuffer(buffers, 4, true);
+                    if (!RunHandshakeLoop(deadline, false)) {
+                        eof_ = true;
+                        return -1;
+                    }
+                    if (QueryContextAttributesW(&ctx_, SECPKG_ATTR_STREAM_SIZES, &streamSizes_) != SEC_E_OK) {
+                        eof_ = true;
+                        return -1;
+                    }
+                    needMoreBytes = encBuf_.empty();
+                    continue;
+                }
+                if (st != SEC_E_OK) {
+                    return -1;
+                }
+
+                SecBuffer* dataBuf = nullptr;
+                for (int i = 0; i < 4; ++i) {
+                    if (buffers[i].BufferType == SECBUFFER_DATA && buffers[i].cbBuffer > 0 && buffers[i].pvBuffer) {
+                        dataBuf = &buffers[i];
+                        break;
+                    }
+                }
+                int copied = 0;
+                if (dataBuf) {
+                    const uint8_t* p = static_cast<const uint8_t*>(dataBuf->pvBuffer);
+                    const size_t n = dataBuf->cbBuffer;
+                    const size_t take = std::min(n, static_cast<size_t>(maxBytes));
+                    memcpy(out, p, take);
+                    if (n > take) {
+                        plainBuf_.assign(p + take, p + n);
+                        plainOffset_ = 0;
+                    }
+                    copied = static_cast<int>(take);
+                }
+
+                ShiftExtraBuffer(buffers, 4, true);
+                if (copied > 0) {
+                    return copied;
+                }
+                // Zero-length decrypted record (e.g., TLS 1.3 control/ticket record): keep reading.
+                if (encBuf_.empty()) {
+                    needMoreBytes = true;
+                    break;
+                }
+            }
+
+            if (needMoreBytes) {
+                if (encBuf_.size() >= kMaxEncBufBytes) return -1;
+                const int n = detail::RecvSomeRaw(sock_, recvTmp, int(sizeof(recvTmp)), deadline);
+                if (n < 0) return -1;
+                if (n == 0) {
+                    if (!encBuf_.empty()) return -1;
+                    eof_ = true;
+                    return 0;
+                }
+                encBuf_.insert(encBuf_.end(), recvTmp, recvTmp + n);
+            }
+        }
+    }
+
+    bool WriteAll(const uint8_t* data, size_t len) {
+        if (!connected_ || eof_) return false;
+        if (len == 0) return true;
+        if (!data) return false;
+
+        const size_t maxMsg = streamSizes_.cbMaximumMessage ? streamSizes_.cbMaximumMessage : 16384;
+        const size_t headerSz = streamSizes_.cbHeader;
+        const size_t trailerSz = streamSizes_.cbTrailer;
+        std::vector<uint8_t> record(headerSz + maxMsg + trailerSz);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs_);
+
+        size_t offset = 0;
+        while (offset < len) {
+            const size_t chunk = std::min(len - offset, maxMsg);
+            memcpy(record.data() + headerSz, data + offset, chunk);
+
+            SecBuffer buffers[4]{};
+            buffers[0].BufferType = SECBUFFER_STREAM_HEADER;
+            buffers[0].cbBuffer = static_cast<ULONG>(headerSz);
+            buffers[0].pvBuffer = record.data();
+            buffers[1].BufferType = SECBUFFER_DATA;
+            buffers[1].cbBuffer = static_cast<ULONG>(chunk);
+            buffers[1].pvBuffer = record.data() + headerSz;
+            buffers[2].BufferType = SECBUFFER_STREAM_TRAILER;
+            buffers[2].cbBuffer = static_cast<ULONG>(trailerSz);
+            buffers[2].pvBuffer = record.data() + headerSz + chunk;
+            buffers[3].BufferType = SECBUFFER_EMPTY;
+
+            SecBufferDesc desc{SECBUFFER_VERSION, 4, buffers};
+            if (EncryptMessage(&ctx_, 0, &desc, 0) != SEC_E_OK) {
+                return false;
+            }
+            const size_t wireLen =
+                size_t(buffers[0].cbBuffer) + size_t(buffers[1].cbBuffer) + size_t(buffers[2].cbBuffer);
+            if (!detail::SendAllRaw(sock_, record.data(), wireLen, deadline)) {
+                return false;
+            }
+            offset += chunk;
+        }
+        return true;
+    }
+
+    void Shutdown() {
+        if (connected_ && haveCtx_ && sock_ != INVALID_SOCKET && !eof_) {
+            DWORD shutType = SCHANNEL_SHUTDOWN;
+            SecBuffer ctrlBuf{sizeof(shutType), SECBUFFER_TOKEN, &shutType};
+            SecBufferDesc ctrlDesc{SECBUFFER_VERSION, 1, &ctrlBuf};
+            if (ApplyControlToken(&ctx_, &ctrlDesc) == SEC_E_OK) {
+                SecBuffer outBuf{0, SECBUFFER_TOKEN, nullptr};
+                SecBufferDesc outDesc{SECBUFFER_VERSION, 1, &outBuf};
+                DWORD outAttrs = 0;
+                TimeStamp expiry{};
+                const ULONG flags = ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT |
+                                    ASC_REQ_CONFIDENTIALITY | ASC_REQ_EXTENDED_ERROR |
+                                    ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM;
+                const SECURITY_STATUS st =
+                    AcceptSecurityContext(&cred_, &ctx_, nullptr, flags, 0, &ctx_, &outDesc, &outAttrs, &expiry);
+                if ((st == SEC_E_OK || st == SEC_I_CONTEXT_EXPIRED || st == SEC_I_CONTINUE_NEEDED) &&
+                    outBuf.pvBuffer && outBuf.cbBuffer > 0) {
+                    const auto shortDeadline =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                    detail::SendAllRaw(sock_, static_cast<const uint8_t*>(outBuf.pvBuffer),
+                                       outBuf.cbBuffer, shortDeadline);
+                }
+                if (outBuf.pvBuffer) FreeContextBuffer(outBuf.pvBuffer);
+            }
+        }
+        if (haveCtx_) {
+            DeleteSecurityContext(&ctx_);
+            haveCtx_ = false;
+        }
+        if (haveCred_) {
+            FreeCredentialsHandle(&cred_);
+            haveCred_ = false;
+        }
+        encBuf_.clear();
+        plainBuf_.clear();
+        plainOffset_ = 0;
+        streamSizes_ = {};
+        connected_ = false;
+        eof_ = false;
+        sock_ = INVALID_SOCKET;
+    }
+
+   private:
+    void ShiftExtraBuffer(const SecBuffer* buffers, int count, bool clearIfNone) {
+        for (int i = 0; i < count; ++i) {
+            if (buffers[i].BufferType == SECBUFFER_EXTRA && buffers[i].cbBuffer > 0) {
+                const size_t extraLen = buffers[i].cbBuffer;
+                if (extraLen < encBuf_.size()) {
+                    const size_t consume = encBuf_.size() - extraLen;
+                    memmove(encBuf_.data(), encBuf_.data() + consume, extraLen);
+                    encBuf_.resize(extraLen);
+                }
+                return;
+            }
+        }
+        if (clearIfNone) {
+            encBuf_.clear();
+        }
+    }
+
+    bool RunHandshakeLoop(std::chrono::steady_clock::time_point deadline, bool needInitialRecv) {
+        constexpr size_t kMaxHandshakeBytes = 256 * 1024;
+        const ULONG reqFlags = ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT |
+                               ASC_REQ_CONFIDENTIALITY | ASC_REQ_EXTENDED_ERROR |
+                               ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM;
+        uint8_t recvTmp[16384];
+        bool needRecv = needInitialRecv || encBuf_.empty();
+
+        for (;;) {
+            if (needRecv) {
+                if (encBuf_.size() >= kMaxHandshakeBytes) return false;
+                const int n = detail::RecvSomeRaw(sock_, recvTmp, int(sizeof(recvTmp)), deadline);
+                if (n <= 0) return false;
+                encBuf_.insert(encBuf_.end(), recvTmp, recvTmp + n);
+                needRecv = false;
+            }
+
+            SecBuffer inBuffers[2]{};
+            inBuffers[0].BufferType = SECBUFFER_TOKEN;
+            inBuffers[0].cbBuffer = static_cast<ULONG>(encBuf_.size());
+            inBuffers[0].pvBuffer = encBuf_.data();
+            inBuffers[1].BufferType = SECBUFFER_EMPTY;
+            inBuffers[1].cbBuffer = 0;
+            inBuffers[1].pvBuffer = nullptr;
+            SecBufferDesc inDesc{SECBUFFER_VERSION, 2, inBuffers};
+
+            SecBuffer outBuf{0, SECBUFFER_TOKEN, nullptr};
+            SecBufferDesc outDesc{SECBUFFER_VERSION, 1, &outBuf};
+            DWORD outAttrs = 0;
+            TimeStamp expiry{};
+
+            const SECURITY_STATUS st = AcceptSecurityContext(
+                &cred_, haveCtx_ ? &ctx_ : nullptr, &inDesc, reqFlags, 0,
+                &ctx_, &outDesc, &outAttrs, &expiry);
+
+            if (st == SEC_E_OK || st == SEC_I_CONTINUE_NEEDED ||
+                st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                haveCtx_ = true;
+            }
+
+            if (outBuf.pvBuffer && outBuf.cbBuffer > 0) {
+                const bool sent = detail::SendAllRaw(sock_, static_cast<const uint8_t*>(outBuf.pvBuffer),
+                                                     outBuf.cbBuffer, deadline);
+                FreeContextBuffer(outBuf.pvBuffer);
+                if (!sent) return false;
+            } else if (outBuf.pvBuffer) {
+                FreeContextBuffer(outBuf.pvBuffer);
+            }
+
+            if (st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                if (CompleteAuthToken(&ctx_, &outDesc) != SEC_E_OK) return false;
+            }
+
+            if (st == SEC_E_INCOMPLETE_MESSAGE) {
+                needRecv = true;
+                continue;
+            }
+
+            // Preserve SECBUFFER_EXTRA bytes even when SEC_E_OK completes the handshake.
+            const size_t prevEncSize = encBuf_.size();
+            ShiftExtraBuffer(inBuffers, 2, true);
+
+            if (st == SEC_E_OK || st == SEC_I_COMPLETE_NEEDED) {
+                return true;
+            }
+            if (st == SEC_I_CONTINUE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                needRecv = encBuf_.empty() || (encBuf_.size() == prevEncSize);
+                continue;
+            }
+            return false;
+        }
+    }
+
+    SOCKET sock_ = INVALID_SOCKET;
+    int timeoutMs_ = 10000;
+    CredHandle cred_{};
+    CtxtHandle ctx_{};
+    SecPkgContext_StreamSizes streamSizes_{};
+    bool haveCred_ = false;
+    bool haveCtx_ = false;
+    bool connected_ = false;
+    bool eof_ = false;
+    std::vector<uint8_t> encBuf_;
+    std::vector<uint8_t> plainBuf_;
+    size_t plainOffset_ = 0;
+};
+
+inline bool VerifyWinHttpServerCertFingerprint(HINTERNET hRequest, std::string_view expectedHex) {
+    if (!hRequest || !detail::IsHexOfLength(expectedHex, 64)) return false;
+    PCCERT_CONTEXT serverCert = nullptr;
+    DWORD cb = sizeof(serverCert);
+    if (!WinHttpQueryOption(hRequest, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &serverCert, &cb) || !serverCert) {
+        return false;
+    }
+    const std::string actual = Sha256Hex(serverCert->pbCertEncoded, serverCert->cbCertEncoded);
+    CertFreeCertificateContext(serverCert);
+    if (actual.size() != 64) return false;
+    return actual == detail::ToLowerAscii(expectedHex);
 }
 
 } // namespace LocalSendCore
