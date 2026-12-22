@@ -7,7 +7,7 @@
 // @homepage        https://island-site-phi.vercel.app/
 // @github          https://github.com/devcode90
 // @include         windhawk.exe
-// @compilerOptions -lole32 -loleaut32 -lshcore -ld2d1 -ldwrite -ldwmapi -lgdi32 -luser32 -lshell32 -lruntimeobject -lwindowscodecs -lsetupapi -lwinhttp -lpdh -lwinmm -lcrypt32 -lws2_32 -liphlpapi -lversion -DWIN32_LEAN_AND_MEAN
+// @compilerOptions -lole32 -loleaut32 -lshcore -ld2d1 -ldwrite -ldwmapi -lgdi32 -luser32 -lshell32 -lruntimeobject -lwindowscodecs -lsetupapi -lwinhttp -lpdh -lwinmm -lcrypt32 -lws2_32 -liphlpapi -lversion -lsecur32 -lncrypt -lbcrypt -DWIN32_LEAN_AND_MEAN
 // @license         MIT
 // ==/WindhawkMod==
 
@@ -1037,6 +1037,899 @@ inline bool ParseJson(std::string_view text, Json* out) {
     return JsonParser(text).Parse(out);
 }
 } // namespace SharedJson
+
+// ==LocalSendCore begin==
+namespace LocalSendCore {
+
+inline constexpr uint16_t kDefaultPort = 53317;
+inline constexpr size_t kMaxPrepareJsonBytes = 1024 * 1024;
+inline constexpr size_t kStreamChunkBytes = 64 * 1024;
+inline constexpr char kMulticastGroup[] = "224.0.0.167";
+
+struct PeerInfo {
+    std::string alias;
+    std::string model;
+    std::string deviceType;
+    std::string ip;
+    std::string protocol;
+    std::string fingerprint;
+    uint16_t port = kDefaultPort;
+    bool download = false;
+    uint64_t lastSeenMs = 0;
+};
+
+struct FileEntry {
+    std::string id;
+    std::string fileName;
+    std::string fileType;
+    std::string sha256;
+    std::string preview;
+    uint64_t size = 0;
+    std::wstring sourcePath;
+    bool isText = false;
+};
+
+struct PrepareUploadRequest {
+    PeerInfo sender;
+    std::vector<FileEntry> files;
+};
+
+struct PrepareUploadResponse {
+    std::string sessionId;
+    std::vector<std::pair<std::string, std::string>> fileTokens;
+};
+
+struct HttpRequestHead {
+    std::string method;
+    std::string target;
+    std::string path;
+    std::string query;
+    std::vector<std::pair<std::string, std::string>> headers;
+    uint64_t contentLength = 0;
+    bool hasContentLength = false;
+    bool chunked = false;
+    bool expectContinue = false;
+};
+
+inline std::string ToUtf8(std::wstring_view w) {
+    if (w.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out(size_t(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+inline std::string JsonEscape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out.push_back(kHex[(c >> 4) & 0xF]);
+                    out.push_back(kHex[c & 0xF]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+namespace detail {
+
+inline std::string ToLowerAscii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+inline std::string TrimOws(std::string_view s) {
+    size_t b = 0;
+    size_t e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t')) --e;
+    return std::string(s.substr(b, e - b));
+}
+
+inline void AppendJsonStrField(std::string* out, std::string_view key, std::string_view val, bool first) {
+    if (!first) out->push_back(',');
+    out->push_back('"');
+    out->append(JsonEscape(key));
+    out->append("\":\"");
+    out->append(JsonEscape(val));
+    out->push_back('"');
+}
+
+inline void AppendPeerFields(std::string* out, const PeerInfo& self) {
+    AppendJsonStrField(out, "alias", self.alias, true);
+    AppendJsonStrField(out, "version", "2.1", false);
+    AppendJsonStrField(out, "deviceModel", self.model, false);
+    AppendJsonStrField(out, "deviceType", self.deviceType.empty() ? "desktop" : self.deviceType, false);
+    AppendJsonStrField(out, "fingerprint", self.fingerprint, false);
+    out->append(",\"port\":");
+    out->append(std::to_string(self.port));
+    AppendJsonStrField(out, "protocol", self.protocol.empty() ? "https" : self.protocol, false);
+    out->append(",\"download\":");
+    out->append(self.download ? "true" : "false");
+}
+
+inline bool ParsePeerFields(const SharedJson::Json& obj, PeerInfo* out) {
+    if (obj.type != SharedJson::Json::Type::Object || !out) return false;
+    const SharedJson::Json* aliasV = obj.Get("alias");
+    if (!aliasV || aliasV->type != SharedJson::Json::Type::String) return false;
+    out->alias = aliasV->str;
+
+    const SharedJson::Json* modelV = obj.Get("deviceModel");
+    if (modelV && modelV->type == SharedJson::Json::Type::String) {
+        out->model = modelV->str;
+    } else {
+        out->model = obj.Str("model");
+    }
+    out->deviceType = obj.Str("deviceType");
+    out->fingerprint = obj.Str("fingerprint");
+    out->protocol = obj.Str("protocol");
+    if (out->protocol.empty()) out->protocol = "https";
+
+    const SharedJson::Json* portV = obj.Get("port");
+    if (portV) {
+        if (portV->type != SharedJson::Json::Type::Number || !std::isfinite(portV->num) ||
+            portV->num < 1.0 || portV->num > 65535.0) {
+            return false;
+        }
+        out->port = static_cast<uint16_t>(std::llround(portV->num));
+    } else {
+        out->port = kDefaultPort;
+    }
+
+    const SharedJson::Json* dlV = obj.Get("download");
+    out->download = (dlV && dlV->type == SharedJson::Json::Type::Bool) ? dlV->b : false;
+    return true;
+}
+
+inline int HexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+inline bool IsDosReservedBaseName(std::wstring_view segment) {
+    const size_t dot = segment.find(L'.');
+    const std::wstring_view base = (dot == std::wstring_view::npos) ? segment : segment.substr(0, dot);
+    if (base.size() < 3 || base.size() > 4) return false;
+
+    wchar_t upper[5] = {};
+    for (size_t i = 0; i < base.size(); ++i) {
+        wchar_t c = base[i];
+        if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
+        upper[i] = c;
+    }
+    const std::wstring_view u(upper, base.size());
+    if (u == L"CON" || u == L"PRN" || u == L"AUX" || u == L"NUL") return true;
+    if (u.size() == 4 && (u.starts_with(L"COM") || u.starts_with(L"LPT"))) {
+        return u[3] >= L'1' && u[3] <= L'9';
+    }
+    return false;
+}
+
+inline bool ParseUint64Strict(std::string_view s, uint64_t* out) {
+    if (s.empty() || !out) return false;
+    uint64_t acc = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (acc > (UINT64_MAX - d) / 10) return false;
+        acc = acc * 10 + d;
+    }
+    *out = acc;
+    return true;
+}
+
+inline bool GetRegularFileSize(const std::wstring& path, uint64_t* sizeOut) {
+    if (!sizeOut) return false;
+    HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER li{};
+    const BOOL ok = GetFileSizeEx(h, &li);
+    CloseHandle(h);
+    if (!ok || li.QuadPart < 0) return false;
+    *sizeOut = static_cast<uint64_t>(li.QuadPart);
+    return true;
+}
+
+inline std::wstring FormatByteCount(uint64_t bytes) {
+    wchar_t buf[64] = {};
+    if (bytes < 1024ULL) {
+        swprintf_s(buf, L"%llu B", static_cast<unsigned long long>(bytes));
+        return buf;
+    }
+    const double d = static_cast<double>(bytes);
+    if (bytes < 1024ULL * 1024ULL) {
+        swprintf_s(buf, L"%.1f KB", d / 1024.0);
+        return buf;
+    }
+    if (bytes < 1024ULL * 1024ULL * 1024ULL) {
+        swprintf_s(buf, L"%.1f MB", d / (1024.0 * 1024.0));
+        return buf;
+    }
+    swprintf_s(buf, L"%.2f GB", d / (1024.0 * 1024.0 * 1024.0));
+    return buf;
+}
+
+}  // namespace detail
+
+inline std::string BuildAnnouncementJson(const PeerInfo& self, bool announce) {
+    std::string out = "{";
+    detail::AppendPeerFields(&out, self);
+    out.append(",\"announce\":");
+    out.append(announce ? "true" : "false");
+    out.push_back('}');
+    return out;
+}
+
+inline bool ParseAnnouncementJson(std::string_view json, PeerInfo* out, bool* announceOut = nullptr) {
+    if (!out || json.empty() || json.size() > kMaxPrepareJsonBytes) return false;
+    SharedJson::Json root;
+    if (!SharedJson::ParseJson(json, &root) || root.type != SharedJson::Json::Type::Object) return false;
+
+    PeerInfo parsed;
+    if (!detail::ParsePeerFields(root, &parsed)) return false;
+    if (announceOut) {
+        const SharedJson::Json* annV = root.Get("announce");
+        *announceOut = (annV && annV->type == SharedJson::Json::Type::Bool) ? annV->b : false;
+    }
+    *out = std::move(parsed);
+    return true;
+}
+
+inline std::string BuildPrepareUploadJson(const PeerInfo& self, const std::vector<FileEntry>& files) {
+    std::string out = "{\"info\":{";
+    detail::AppendPeerFields(&out, self);
+    out.append("},\"files\":{");
+    for (size_t i = 0; i < files.size(); ++i) {
+        const FileEntry& f = files[i];
+        if (i > 0) out.push_back(',');
+        out.push_back('"');
+        out.append(JsonEscape(f.id));
+        out.append("\":{");
+        detail::AppendJsonStrField(&out, "id", f.id, true);
+        detail::AppendJsonStrField(&out, "fileName", f.fileName, false);
+        out.append(",\"size\":");
+        out.append(std::to_string(f.size));
+        detail::AppendJsonStrField(&out, "fileType", f.fileType.empty() ? "application/octet-stream" : f.fileType, false);
+        if (!f.sha256.empty()) detail::AppendJsonStrField(&out, "sha256", f.sha256, false);
+        if (!f.preview.empty()) detail::AppendJsonStrField(&out, "preview", f.preview, false);
+        out.push_back('}');
+    }
+    out.append("}}");
+    return out;
+}
+
+inline bool ParsePrepareUploadRequest(std::string_view json, PrepareUploadRequest* out) {
+    if (!out || json.empty() || json.size() > kMaxPrepareJsonBytes) return false;
+    *out = PrepareUploadRequest{};
+
+    SharedJson::Json root;
+    if (!SharedJson::ParseJson(json, &root) || root.type != SharedJson::Json::Type::Object) return false;
+
+    const SharedJson::Json* infoV = root.Get("info");
+    if (!infoV || !detail::ParsePeerFields(*infoV, &out->sender)) return false;
+
+    const SharedJson::Json* filesV = root.Get("files");
+    if (!filesV || filesV->type != SharedJson::Json::Type::Object) return false;
+
+    out->files.reserve(filesV->obj.size());
+    for (const auto& kv : filesV->obj) {
+        const SharedJson::Json& fv = kv.second;
+        if (fv.type != SharedJson::Json::Type::Object) return false;
+
+        FileEntry e;
+        e.id = fv.Str("id");
+        if (e.id.empty()) e.id = kv.first;
+        if (e.id.empty()) return false;
+
+        const SharedJson::Json* nameV = fv.Get("fileName");
+        if (!nameV || nameV->type != SharedJson::Json::Type::String || nameV->str.empty()) return false;
+        e.fileName = nameV->str;
+
+        const SharedJson::Json* sizeV = fv.Get("size");
+        if (!sizeV || sizeV->type != SharedJson::Json::Type::Number ||
+            !std::isfinite(sizeV->num) || sizeV->num < 0.0 || sizeV->num > 9007199254740991.0) {
+            return false;
+        }
+        e.size = static_cast<uint64_t>(std::llround(sizeV->num));
+        e.fileType = fv.Str("fileType");
+        e.sha256 = fv.Str("sha256");
+        e.preview = fv.Str("preview");
+        out->files.push_back(std::move(e));
+    }
+    return true;
+}
+
+inline std::string BuildPrepareUploadResponseJson(const PrepareUploadResponse& resp) {
+    std::string out = "{";
+    detail::AppendJsonStrField(&out, "sessionId", resp.sessionId, true);
+    out.append(",\"files\":{");
+    for (size_t i = 0; i < resp.fileTokens.size(); ++i) {
+        detail::AppendJsonStrField(&out, resp.fileTokens[i].first, resp.fileTokens[i].second, i == 0);
+    }
+    out.append("}}");
+    return out;
+}
+
+inline bool ParsePrepareUploadResponse(std::string_view json, PrepareUploadResponse* out) {
+    if (!out || json.empty() || json.size() > kMaxPrepareJsonBytes) return false;
+    *out = PrepareUploadResponse{};
+
+    SharedJson::Json root;
+    if (!SharedJson::ParseJson(json, &root) || root.type != SharedJson::Json::Type::Object) return false;
+
+    const SharedJson::Json* sidV = root.Get("sessionId");
+    if (!sidV || sidV->type != SharedJson::Json::Type::String || sidV->str.empty()) return false;
+    out->sessionId = sidV->str;
+
+    const SharedJson::Json* filesV = root.Get("files");
+    if (!filesV || filesV->type != SharedJson::Json::Type::Object) return false;
+
+    out->fileTokens.reserve(filesV->obj.size());
+    for (const auto& kv : filesV->obj) {
+        if (kv.second.type != SharedJson::Json::Type::String) return false;
+        out->fileTokens.emplace_back(kv.first, kv.second.str);
+    }
+    return true;
+}
+
+inline bool SanitizeRelativePath(std::string_view rawUtf8, std::wstring* normalizedRelPath) {
+    if (!normalizedRelPath) return false;
+    normalizedRelPath->clear();
+    if (rawUtf8.empty()) return false;
+
+    for (unsigned char c : rawUtf8) {
+        if (c < 0x20 || c == ':') return false;
+    }
+    if (rawUtf8.front() == '/' || rawUtf8.front() == '\\') return false;
+
+    const int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                         rawUtf8.data(), int(rawUtf8.size()), nullptr, 0);
+    if (wlen <= 0) return false;
+    std::wstring wide(size_t(wlen), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                            rawUtf8.data(), int(rawUtf8.size()), wide.data(), wlen) <= 0) {
+        return false;
+    }
+
+    std::wstring result;
+    result.reserve(wide.size());
+
+    size_t i = 0;
+    while (i < wide.size()) {
+        size_t next = wide.find_first_of(L"/\\", i);
+        if (next == std::wstring::npos) next = wide.size();
+        const std::wstring_view seg(wide.data() + i, next - i);
+        if (seg.empty()) return false;
+        if (seg == L"." || seg == L"..") return false;
+        if (seg.back() == L' ' || seg.back() == L'.') return false;
+
+        for (wchar_t ch : seg) {
+            if (ch < 0x20) return false;
+            switch (ch) {
+                case L'<':
+                case L'>':
+                case L':':
+                case L'"':
+                case L'/':
+                case L'\\':
+                case L'|':
+                case L'?':
+                case L'*':
+                    return false;
+                default:
+                    break;
+            }
+        }
+        if (detail::IsDosReservedBaseName(seg)) return false;
+
+        if (!result.empty()) result.push_back(L'\\');
+        result.append(seg);
+
+        if (next == wide.size()) break;
+        i = next + 1;
+        if (i == wide.size()) return false;  // trailing slash
+    }
+
+    if (result.empty()) return false;
+    *normalizedRelPath = std::move(result);
+    return true;
+}
+
+inline bool ValidatePrepareBatch(const std::vector<FileEntry>& files, std::vector<std::wstring>* sanitizedRelPaths) {
+    if (sanitizedRelPaths) sanitizedRelPaths->clear();
+    if (files.empty()) return false;
+
+    std::vector<std::wstring> validated;
+    validated.reserve(files.size());
+    for (const FileEntry& f : files) {
+        std::wstring rel;
+        if (!SanitizeRelativePath(f.fileName, &rel)) {
+            if (sanitizedRelPaths) sanitizedRelPaths->clear();
+            return false;
+        }
+        validated.push_back(std::move(rel));
+    }
+    if (sanitizedRelPaths) *sanitizedRelPaths = std::move(validated);
+    return true;
+}
+
+inline std::wstring ResolveUniqueFilePath(const std::wstring& saveRoot, const std::wstring& sanitizedRelPath) {
+    std::wstring base = saveRoot;
+    while (base.size() > 3 && (base.back() == L'\\' || base.back() == L'/')) {
+        base.pop_back();
+    }
+    std::wstring candidate = base;
+    if (!candidate.empty() && candidate.back() != L'\\' && candidate.back() != L'/') {
+        candidate.push_back(L'\\');
+    }
+    candidate.append(sanitizedRelPath);
+
+    if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return candidate;
+    }
+
+    const size_t slash = candidate.find_last_of(L'\\');
+    const std::wstring dirPrefix = (slash == std::wstring::npos) ? L"" : candidate.substr(0, slash + 1);
+    const std::wstring fileName = (slash == std::wstring::npos) ? candidate : candidate.substr(slash + 1);
+
+    const size_t dot = fileName.find_last_of(L'.');
+    const bool hasExt = (dot != std::wstring::npos && dot > 0);
+    const std::wstring stem = hasExt ? fileName.substr(0, dot) : fileName;
+    const std::wstring ext = hasExt ? fileName.substr(dot) : L"";
+
+    for (uint32_t n = 1;; ++n) {
+        std::wstring nextPath = dirPrefix + stem + L" (" + std::to_wstring(n) + L")" + ext;
+        if (GetFileAttributesW(nextPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return nextPath;
+        }
+    }
+}
+
+inline std::string UrlDecode(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            const int hi = detail::HexDigit(s[i + 1]);
+            const int lo = detail::HexDigit(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+inline std::string GetQueryParam(std::string_view query, std::string_view key) {
+    size_t pos = 0;
+    while (pos <= query.size()) {
+        size_t amp = query.find('&', pos);
+        if (amp == std::string_view::npos) amp = query.size();
+        const std::string_view part = query.substr(pos, amp - pos);
+        if (!part.empty()) {
+            const size_t eq = part.find('=');
+            const std::string_view rawKey = (eq == std::string_view::npos) ? part : part.substr(0, eq);
+            const std::string_view rawVal = (eq == std::string_view::npos) ? std::string_view() : part.substr(eq + 1);
+            if (UrlDecode(rawKey) == key) {
+                return UrlDecode(rawVal);
+            }
+        }
+        if (amp == query.size()) break;
+        pos = amp + 1;
+    }
+    return std::string();
+}
+
+inline std::string GetHeaderValue(const HttpRequestHead& head, std::string_view lowerName) {
+    const std::string target = detail::ToLowerAscii(lowerName);
+    for (const auto& kv : head.headers) {
+        if (kv.first == target) return kv.second;
+    }
+    return std::string();
+}
+
+inline bool ParseHttpRequestHead(std::string_view rawHead, HttpRequestHead* out) {
+    if (!out || rawHead.empty()) return false;
+    *out = HttpRequestHead{};
+
+    const size_t lineEnd = rawHead.find("\r\n");
+    if (lineEnd == std::string_view::npos) return false;
+    const std::string_view reqLine = rawHead.substr(0, lineEnd);
+
+    const size_t sp1 = reqLine.find(' ');
+    if (sp1 == std::string_view::npos || sp1 == 0) return false;
+    const size_t sp2 = reqLine.find(' ', sp1 + 1);
+    if (sp2 == std::string_view::npos || sp2 == sp1 + 1) return false;
+
+    out->method = std::string(reqLine.substr(0, sp1));
+    out->target = std::string(reqLine.substr(sp1 + 1, sp2 - sp1 - 1));
+    const std::string_view version = reqLine.substr(sp2 + 1);
+    if (!version.starts_with("HTTP/1.")) return false;
+
+    const size_t qPos = out->target.find('?');
+    if (qPos == std::string::npos) {
+        out->path = out->target;
+    } else {
+        out->path = out->target.substr(0, qPos);
+        out->query = out->target.substr(qPos + 1);
+    }
+
+    size_t pos = lineEnd + 2;
+    while (pos < rawHead.size()) {
+        size_t next = rawHead.find("\r\n", pos);
+        if (next == std::string_view::npos) next = rawHead.size();
+        const std::string_view line = rawHead.substr(pos, next - pos);
+        pos = (next == rawHead.size()) ? rawHead.size() : next + 2;
+
+        if (line.empty()) break;
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos || colon == 0) return false;
+        const std::string_view rawName = line.substr(0, colon);
+        for (char c : rawName) {
+            if (c == ' ' || c == '\t') return false;
+        }
+        std::string name = detail::ToLowerAscii(rawName);
+        std::string value = detail::TrimOws(line.substr(colon + 1));
+
+        if (name == "content-length") {
+            uint64_t parsedLen = 0;
+            if (!detail::ParseUint64Strict(value, &parsedLen)) return false;
+            if (out->hasContentLength && out->contentLength != parsedLen) return false;
+            out->hasContentLength = true;
+            out->contentLength = parsedLen;
+        } else if (name == "transfer-encoding") {
+            if (detail::ToLowerAscii(value).find("chunked") != std::string::npos) {
+                out->chunked = true;
+            }
+        } else if (name == "expect") {
+            if (detail::ToLowerAscii(value) == "100-continue") {
+                out->expectContinue = true;
+            }
+        }
+        out->headers.emplace_back(std::move(name), std::move(value));
+    }
+    return true;
+}
+
+class ChunkedBodyDecoder {
+   public:
+    enum class FeedResult { NeedMore, Done, Error };
+
+    FeedResult Feed(const uint8_t* data, size_t len, const std::function<bool(const uint8_t*, size_t)>& onChunk) {
+        if (state_ == State::Done) return FeedResult::Done;
+        if (state_ == State::Error) return FeedResult::Error;
+        if (len == 0) return FeedResult::NeedMore;
+        if (!data) {
+            state_ = State::Error;
+            return FeedResult::Error;
+        }
+
+        size_t i = 0;
+        while (i < len) {
+            switch (state_) {
+                case State::SizeLine: {
+                    const uint8_t b = data[i++];
+                    if (sizeLineSawCr_) {
+                        if (b != '\n') return Fail();
+                        if (!sizeLineHasHex_) return Fail();
+                        sizeLineSawCr_ = false;
+                        sizeLineHasHex_ = false;
+                        sizeLineInExt_ = false;
+                        sizeLineSawOws_ = false;
+                        sizeLineLen_ = 0;
+                        if (chunkSize_ == 0) {
+                            trailerLineLen_ = 0;
+                            trailerSawCr_ = false;
+                            trailerTotalBytes_ = 0;
+                            state_ = State::Trailer;
+                        } else {
+                            remaining_ = chunkSize_;
+                            chunkSize_ = 0;
+                            state_ = State::Data;
+                        }
+                        break;
+                    }
+                    if (++sizeLineLen_ > kMaxSizeLineBytes) return Fail();
+                    if (b == '\r') {
+                        sizeLineSawCr_ = true;
+                        break;
+                    }
+                    if (b == '\n') return Fail();
+                    if (sizeLineInExt_) break;
+                    if (b == ';') {
+                        if (!sizeLineHasHex_) return Fail();
+                        sizeLineInExt_ = true;
+                        break;
+                    }
+                    if (b == ' ' || b == '\t') {
+                        if (!sizeLineHasHex_) return Fail();
+                        sizeLineSawOws_ = true;
+                        break;
+                    }
+                    if (sizeLineSawOws_) return Fail();
+                    const int d = detail::HexDigit(static_cast<char>(b));
+                    if (d < 0) return Fail();
+                    if (chunkSize_ > (SIZE_MAX - static_cast<size_t>(d)) / 16) return Fail();
+                    chunkSize_ = (chunkSize_ * 16) + static_cast<size_t>(d);
+                    sizeLineHasHex_ = true;
+                    break;
+                }
+                case State::Data: {
+                    const size_t avail = len - i;
+                    const size_t take = (avail < remaining_) ? avail : remaining_;
+                    if (take > 0) {
+                        if (!onChunk || !onChunk(data + i, take)) return Fail();
+                        i += take;
+                        remaining_ -= take;
+                    }
+                    if (remaining_ == 0) {
+                        state_ = State::DataCr;
+                    }
+                    break;
+                }
+                case State::DataCr: {
+                    if (data[i++] != '\r') return Fail();
+                    state_ = State::DataLf;
+                    break;
+                }
+                case State::DataLf: {
+                    if (data[i++] != '\n') return Fail();
+                    state_ = State::SizeLine;
+                    break;
+                }
+                case State::Trailer: {
+                    const uint8_t b = data[i++];
+                    if (++trailerTotalBytes_ > kMaxTrailerBytes) return Fail();
+                    if (b == '\r') {
+                        if (trailerSawCr_) return Fail();
+                        trailerSawCr_ = true;
+                    } else if (b == '\n') {
+                        if (!trailerSawCr_) return Fail();
+                        if (trailerLineLen_ == 0) {
+                            state_ = State::Done;
+                            return FeedResult::Done;
+                        }
+                        trailerLineLen_ = 0;
+                        trailerSawCr_ = false;
+                    } else {
+                        if (trailerSawCr_) return Fail();
+                        ++trailerLineLen_;
+                    }
+                    break;
+                }
+                case State::Done:
+                    return FeedResult::Done;
+                case State::Error:
+                    return FeedResult::Error;
+            }
+        }
+        return (state_ == State::Done) ? FeedResult::Done : FeedResult::NeedMore;
+    }
+
+   private:
+    enum class State { SizeLine, Data, DataCr, DataLf, Trailer, Done, Error };
+
+    static constexpr size_t kMaxSizeLineBytes = 4096;
+    static constexpr size_t kMaxTrailerBytes = 16384;
+
+    FeedResult Fail() {
+        state_ = State::Error;
+        return FeedResult::Error;
+    }
+
+    State state_ = State::SizeLine;
+    size_t chunkSize_ = 0;
+    size_t remaining_ = 0;
+    size_t sizeLineLen_ = 0;
+    bool sizeLineHasHex_ = false;
+    bool sizeLineSawOws_ = false;
+    bool sizeLineInExt_ = false;
+    bool sizeLineSawCr_ = false;
+    size_t trailerLineLen_ = 0;
+    size_t trailerTotalBytes_ = 0;
+    bool trailerSawCr_ = false;
+};
+
+inline std::string GuessMimeType(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    const size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) {
+        return "application/octet-stream";
+    }
+    std::string ext = detail::ToLowerAscii(ToUtf8(std::wstring_view(path).substr(dot)));
+    static constexpr struct {
+        const char* ext;
+        const char* mime;
+    } kMimeMap[] = {
+        {".png", "image/png"},
+        {".jpg", "image/jpeg"},
+        {".jpeg", "image/jpeg"},
+        {".gif", "image/gif"},
+        {".webp", "image/webp"},
+        {".bmp", "image/bmp"},
+        {".svg", "image/svg+xml"},
+        {".ico", "image/x-icon"},
+        {".mp4", "video/mp4"},
+        {".mov", "video/quicktime"},
+        {".mkv", "video/x-matroska"},
+        {".webm", "video/webm"},
+        {".mp3", "audio/mpeg"},
+        {".wav", "audio/wav"},
+        {".flac", "audio/flac"},
+        {".ogg", "audio/ogg"},
+        {".pdf", "application/pdf"},
+        {".txt", "text/plain"},
+        {".log", "text/plain"},
+        {".md", "text/markdown"},
+        {".json", "application/json"},
+        {".csv", "text/csv"},
+        {".html", "text/html"},
+        {".htm", "text/html"},
+        {".zip", "application/zip"},
+        {".7z", "application/x-7z-compressed"},
+        {".tar", "application/x-tar"},
+        {".gz", "application/gzip"},
+    };
+    for (const auto& entry : kMimeMap) {
+        if (ext == entry.ext) return entry.mime;
+    }
+    return "application/octet-stream";
+}
+
+inline bool CollectDropPayload(const std::vector<std::wstring>& paths,
+                               std::vector<FileEntry>* out,
+                               std::wstring* errorOut) {
+    if (!out) return false;
+    out->clear();
+    if (errorOut) errorOut->clear();
+    if (paths.empty()) {
+        if (errorOut) *errorOut = L"No files were dropped.";
+        return false;
+    }
+
+    uint64_t nextId = 1;
+    std::function<bool(const std::wstring&, const std::string&)> walkDir =
+        [&](const std::wstring& dirPath, const std::string& relPrefix) -> bool {
+        WIN32_FIND_DATAW fd{};
+        const std::wstring pattern = dirPath + L"\\*";
+        HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return true;
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                continue;
+            }
+            const std::wstring childPath = dirPath + L"\\" + fd.cFileName;
+            const std::string childRel = relPrefix + "/" + ToUtf8(fd.cFileName);
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                if (!walkDir(childPath, childRel)) {
+                    FindClose(h);
+                    return false;
+                }
+            } else {
+                uint64_t fileSize = 0;
+                if (!detail::GetRegularFileSize(childPath, &fileSize)) {
+                    FindClose(h);
+                    if (errorOut) *errorOut = L"Could not read file size: " + childPath;
+                    return false;
+                }
+                FileEntry entry;
+                entry.id = "f" + std::to_string(nextId++);
+                entry.fileName = childRel;
+                entry.fileType = GuessMimeType(childPath);
+                entry.size = fileSize;
+                entry.sourcePath = childPath;
+                out->push_back(std::move(entry));
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        return true;
+    };
+
+    for (const std::wstring& rawPath : paths) {
+        std::wstring clean = rawPath;
+        while (clean.size() > 3 && (clean.back() == L'\\' || clean.back() == L'/')) {
+            clean.pop_back();
+        }
+        const DWORD attrs = GetFileAttributesW(clean.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            out->clear();
+            if (errorOut) *errorOut = L"File or folder not found: " + clean;
+            return false;
+        }
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            continue;
+        }
+        const size_t slash = clean.find_last_of(L"\\/");
+        const std::wstring baseName = (slash == std::wstring::npos) ? clean : clean.substr(slash + 1);
+        const std::string baseUtf8 = ToUtf8(baseName);
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (!walkDir(clean, baseUtf8)) {
+                out->clear();
+                return false;
+            }
+        } else {
+            uint64_t fileSize = 0;
+            if (!detail::GetRegularFileSize(clean, &fileSize)) {
+                out->clear();
+                if (errorOut) *errorOut = L"Could not read file size: " + clean;
+                return false;
+            }
+            FileEntry entry;
+            entry.id = "f" + std::to_string(nextId++);
+            entry.fileName = baseUtf8;
+            entry.fileType = GuessMimeType(clean);
+            entry.size = fileSize;
+            entry.sourcePath = clean;
+            out->push_back(std::move(entry));
+        }
+    }
+
+    if (out->empty()) {
+        if (errorOut) *errorOut = L"No files found in the dropped folders.";
+        return false;
+    }
+    return true;
+}
+
+inline std::wstring FormatTransferSummary(const std::vector<FileEntry>& files) {
+    if (files.empty()) return L"0 files";
+    uint64_t total = 0;
+    for (const auto& f : files) total += f.size;
+    if (files.size() == 1) {
+        return SharedJson::FromUtf8(files[0].fileName) + L" (" + detail::FormatByteCount(total) + L")";
+    }
+    return std::to_wstring(files.size()) + L" files (" + detail::FormatByteCount(total) + L")";
+}
+
+inline std::wstring FormatSpeed(double bytesPerSec) {
+    if (!std::isfinite(bytesPerSec) || bytesPerSec <= 0.0) return L"0 B/s";
+    static constexpr const wchar_t* kUnits[] = {L"B/s", L"KB/s", L"MB/s", L"GB/s"};
+    double v = bytesPerSec;
+    int unit = 0;
+    while (v >= 1024.0 && unit < 3) {
+        v /= 1024.0;
+        ++unit;
+    }
+    wchar_t buf[64] = {};
+    if (unit == 0) {
+        swprintf_s(buf, L"%.0f %s", v, kUnits[unit]);
+    } else {
+        swprintf_s(buf, L"%.1f %s", v, kUnits[unit]);
+    }
+    return buf;
+}
+
+} // namespace LocalSendCore
+// ==LocalSendCore end==
 
 namespace { const wchar_t* Loc(const wchar_t* english); }
 
