@@ -1,6 +1,6 @@
 // ==WindhawkMod==
-// @id              dynamic-island-for-windows
-// @name            Dynamic Island for Windows
+// @id              dynamic-island
+// @name            Dynamic Island by pishun
 // @description     A living, breathing pill overlay inspired by iPhone's Dynamic Island. Reacts to media, downloads, clipboard, battery, and more.
 // @version         1.5.1.3
 // @author          datpusheen
@@ -2292,18 +2292,33 @@ inline bool SendAllRaw(SOCKET sock,
                        const uint8_t* data,
                        size_t len,
                        std::chrono::steady_clock::time_point deadline,
-                       const std::atomic<bool>* cancelFlag = nullptr) {
+                       const std::atomic<bool>* cancelFlag = nullptr,
+                       int* outWsaErr = nullptr) {
     size_t sent = 0;
     while (sent < len) {
         const int ready = WaitSocketReady(sock, true, deadline, cancelFlag);
-        if (ready <= 0) return false;
+        if (ready <= 0) {
+            if (outWsaErr) {
+                if (ready == 0) {
+                    *outWsaErr = WSAETIMEDOUT;
+                } else if (!(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+                    *outWsaErr = WSAGetLastError();
+                }
+            }
+            return false;
+        }
         const int chunk = static_cast<int>(std::min<size_t>(len - sent, 65536));
         const int n = send(sock, reinterpret_cast<const char*>(data + sent), chunk, 0);
         if (n < 0) {
-            if (WSAGetLastError() == WSAEINTR) continue;
+            const int err = WSAGetLastError();
+            if (err == WSAEINTR) continue;
+            if (outWsaErr) *outWsaErr = err;
             return false;
         }
-        if (n == 0) return false;
+        if (n == 0) {
+            if (outWsaErr) *outWsaErr = WSAECONNRESET;
+            return false;
+        }
         sent += static_cast<size_t>(n);
     }
     return true;
@@ -2313,12 +2328,26 @@ inline int RecvSomeRaw(SOCKET sock,
                        uint8_t* out,
                        int cap,
                        std::chrono::steady_clock::time_point deadline,
-                       const std::atomic<bool>* cancelFlag = nullptr) {
+                       const std::atomic<bool>* cancelFlag = nullptr,
+                       int* outWsaErr = nullptr) {
     for (;;) {
         const int ready = WaitSocketReady(sock, false, deadline, cancelFlag);
-        if (ready <= 0) return -1;
+        if (ready <= 0) {
+            if (outWsaErr) {
+                if (ready == 0) {
+                    *outWsaErr = WSAETIMEDOUT;
+                } else if (!(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+                    *outWsaErr = WSAGetLastError();
+                }
+            }
+            return -1;
+        }
         const int n = recv(sock, reinterpret_cast<char*>(out), cap, 0);
-        if (n < 0 && WSAGetLastError() == WSAEINTR) continue;
+        if (n < 0) {
+            const int err = WSAGetLastError();
+            if (err == WSAEINTR) continue;
+            if (outWsaErr) *outWsaErr = err;
+        }
         return n;
     }
 }
@@ -4748,99 +4777,1177 @@ inline MulticastJoinStats JoinMulticastOnAdapters(SOCKET sock,
     return stats;
 }
 
-struct WinHttpPinContext {
-    std::string expectedFingerprint;
-    std::atomic<bool> checked{false};
-    std::atomic<bool> ok{false};
-};
+}  // namespace detail
 
-inline void CALLBACK WinHttpPinCallback(HINTERNET hInternet,
-                                        DWORD_PTR dwContext,
-                                        DWORD dwInternetStatus,
-                                        LPVOID,
-                                        DWORD) {
-    if (dwInternetStatus != WINHTTP_CALLBACK_STATUS_SENDING_REQUEST || dwContext == 0) {
-        return;
-    }
-    auto* ctx = reinterpret_cast<WinHttpPinContext*>(dwContext);
-    if (ctx->expectedFingerprint.empty()) return;
-    const bool matched = VerifyWinHttpServerCertFingerprint(hInternet, ctx->expectedFingerprint);
-    ctx->ok.store(matched, std::memory_order_release);
-    ctx->checked.store(true, std::memory_order_release);
-}
+class SchannelClientSession {
+   public:
+    SchannelClientSession() = default;
+    ~SchannelClientSession() { Shutdown(); }
+    SchannelClientSession(const SchannelClientSession&) = delete;
+    SchannelClientSession& operator=(const SchannelClientSession&) = delete;
 
-inline void ConfigureWinHttpRequestSecurity(HINTERNET hRequest,
-                                            bool useHttps,
-                                            WinHttpPinContext* pinCtx) {
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY,
-                     &redirectPolicy, sizeof(redirectPolicy));
-    if (!useHttps) return;
+    // Borrows sock; caller retains ownership.
+    void SetCancelFlag(const std::atomic<bool>* cancelFlag) { cancelFlag_ = cancelFlag; }
 
-    DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
-                     SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                     SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
-
-    if (pinCtx && !pinCtx->expectedFingerprint.empty()) {
-        DWORD_PTR ctxVal = reinterpret_cast<DWORD_PTR>(pinCtx);
-        WinHttpSetOption(hRequest, WINHTTP_OPTION_CONTEXT_VALUE, &ctxVal, sizeof(ctxVal));
-        WinHttpSetStatusCallback(hRequest, &WinHttpPinCallback,
-                                 WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
-    }
-}
-
-inline bool CheckWinHttpPinResult(HINTERNET hRequest, const WinHttpPinContext& pinCtx) {
-    if (pinCtx.checked.load(std::memory_order_acquire)) {
-        return pinCtx.ok.load(std::memory_order_acquire);
-    }
-    return VerifyWinHttpServerCertFingerprint(hRequest, pinCtx.expectedFingerprint);
-}
-
-inline bool WinHttpWriteAllExact(HINTERNET hRequest,
-                                 const uint8_t* data,
-                                 size_t len,
-                                 const std::atomic<bool>* cancelFlag = nullptr) {
-    size_t offset = 0;
-    while (offset < len) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, kStreamChunkBytes));
-        DWORD written = 0;
-        if (!WinHttpWriteData(hRequest, data + offset, chunk, &written) || written == 0) {
+    bool ConnectAndHandshake(SOCKET sock, int timeoutMs) {
+        Shutdown();
+        peerFingerprintHex_.clear();
+        lastSecStatus_ = SEC_E_OK;
+        lastWsaError_ = 0;
+        if (sock == INVALID_SOCKET) {
+            lastSecStatus_ = SEC_E_INVALID_HANDLE;
             return false;
         }
-        offset += written;
+        timeoutMs_ = (timeoutMs > 0) ? timeoutMs : 10000;
+        sock_ = sock;
+
+        SCHANNEL_CRED cred{};
+        cred.dwVersion = SCHANNEL_CRED_VERSION;
+        cred.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION |
+                       SCH_CRED_NO_DEFAULT_CREDS |
+                       SCH_CRED_NO_SERVERNAME_CHECK |
+                       SCH_CRED_IGNORE_NO_REVOCATION_CHECK |
+                       SCH_CRED_IGNORE_REVOCATION_OFFLINE;
+
+        DWORD protoAttempts[3] = {};
+        int numAttempts = 0;
+#ifdef SP_PROT_TLS1_3_CLIENT
+        protoAttempts[numAttempts++] = SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT;
+#endif
+        protoAttempts[numAttempts++] = SP_PROT_TLS1_2_CLIENT;
+        protoAttempts[numAttempts++] = 0;
+
+        SECURITY_STATUS st = SEC_E_INTERNAL_ERROR;
+        TimeStamp expiry{};
+        for (int i = 0; i < numAttempts; ++i) {
+            cred.grbitEnabledProtocols = protoAttempts[i];
+            st = AcquireCredentialsHandleW(
+                nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_OUTBOUND,
+                nullptr, &cred, nullptr, nullptr, &cred_, &expiry);
+            if (st == SEC_E_OK) break;
+        }
+        if (st != SEC_E_OK) {
+            lastSecStatus_ = st;
+            Shutdown();
+            return false;
+        }
+        haveCred_ = true;
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs_);
+        if (!RunHandshakeLoop(deadline, true)) {
+            Shutdown();
+            return false;
+        }
+
+        if (!RefreshStreamSizesAndPeerCert(true)) {
+            Shutdown();
+            return false;
+        }
+        connected_ = true;
+        eof_ = false;
+        return true;
+    }
+
+    const std::string& PeerFingerprintHex() const { return peerFingerprintHex_; }
+    SECURITY_STATUS LastSecurityStatus() const { return lastSecStatus_; }
+    int LastWsaError() const { return lastWsaError_; }
+
+    int Read(uint8_t* out, int maxBytes, int timeoutMs = -1) {
+        if (!out || maxBytes <= 0) return -1;
+        if (!connected_) return eof_ ? 0 : -1;
+
+        if (plainOffset_ < plainBuf_.size()) {
+            const size_t avail = plainBuf_.size() - plainOffset_;
+            const size_t copyLen = std::min(avail, static_cast<size_t>(maxBytes));
+            memcpy(out, plainBuf_.data() + plainOffset_, copyLen);
+            plainOffset_ += copyLen;
+            if (plainOffset_ == plainBuf_.size()) {
+                plainBuf_.clear();
+                plainOffset_ = 0;
+            }
+            return static_cast<int>(copyLen);
+        }
+        if (eof_) return 0;
+
+        const int effTimeoutMs = (timeoutMs < 0) ? timeoutMs_ : timeoutMs;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(effTimeoutMs);
+        constexpr size_t kMaxEncBufBytes = 1024 * 1024;
+        uint8_t recvTmp[32768];
+
+        for (;;) {
+            bool needMoreBytes = encBuf_.empty();
+            while (!encBuf_.empty()) {
+                SecBuffer buffers[4]{};
+                buffers[0].BufferType = SECBUFFER_DATA;
+                buffers[0].cbBuffer = static_cast<ULONG>(encBuf_.size());
+                buffers[0].pvBuffer = encBuf_.data();
+                buffers[1].BufferType = SECBUFFER_EMPTY;
+                buffers[2].BufferType = SECBUFFER_EMPTY;
+                buffers[3].BufferType = SECBUFFER_EMPTY;
+
+                SecBufferDesc desc{SECBUFFER_VERSION, 4, buffers};
+                const SECURITY_STATUS st = DecryptMessage(&ctx_, &desc, 0, nullptr);
+                if (st == SEC_E_INCOMPLETE_MESSAGE) {
+                    needMoreBytes = true;
+                    break;
+                }
+                if (st == SEC_I_CONTEXT_EXPIRED) {
+                    encBuf_.clear();
+                    eof_ = true;
+                    return 0;
+                }
+                if (st == SEC_I_RENEGOTIATE) {
+                    ShiftExtraBuffer(buffers, 4, true);
+                    if (!RunHandshakeLoop(deadline, false) || !RefreshStreamSizesAndPeerCert(false)) {
+                        eof_ = true;
+                        return -1;
+                    }
+                    needMoreBytes = encBuf_.empty();
+                    continue;
+                }
+                if (st != SEC_E_OK) {
+                    lastSecStatus_ = st;
+                    return -1;
+                }
+
+                SecBuffer* dataBuf = nullptr;
+                for (int i = 0; i < 4; ++i) {
+                    if (buffers[i].BufferType == SECBUFFER_DATA && buffers[i].cbBuffer > 0 && buffers[i].pvBuffer) {
+                        dataBuf = &buffers[i];
+                        break;
+                    }
+                }
+                int copied = 0;
+                if (dataBuf) {
+                    const uint8_t* p = static_cast<const uint8_t*>(dataBuf->pvBuffer);
+                    const size_t n = dataBuf->cbBuffer;
+                    const size_t take = std::min(n, static_cast<size_t>(maxBytes));
+                    memcpy(out, p, take);
+                    if (n > take) {
+                        plainBuf_.assign(p + take, p + n);
+                        plainOffset_ = 0;
+                    }
+                    copied = static_cast<int>(take);
+                }
+
+                ShiftExtraBuffer(buffers, 4, true);
+                if (copied > 0) {
+                    return copied;
+                }
+                // Zero-length decrypted record (e.g. TLS 1.3 control/ticket): keep reading.
+                if (encBuf_.empty()) {
+                    needMoreBytes = true;
+                    break;
+                }
+            }
+
+            if (needMoreBytes) {
+                if (encBuf_.size() >= kMaxEncBufBytes) {
+                    lastSecStatus_ = SEC_E_BUFFER_TOO_SMALL;
+                    return -1;
+                }
+                int wsaErr = 0;
+                const int n = detail::RecvSomeRaw(sock_, recvTmp, int(sizeof(recvTmp)), deadline, cancelFlag_, &wsaErr);
+                if (n < 0) {
+                    if (wsaErr != 0) lastWsaError_ = wsaErr;
+                    return -1;
+                }
+                if (n == 0) {
+                    if (!encBuf_.empty()) {
+                        lastSecStatus_ = SEC_E_INCOMPLETE_MESSAGE;
+                        return -1;
+                    }
+                    eof_ = true;
+                    return 0;
+                }
+                encBuf_.insert(encBuf_.end(), recvTmp, recvTmp + n);
+            }
+        }
+    }
+
+    bool WriteAll(const uint8_t* data, size_t len, int timeoutMs = -1) {
+        if (!connected_ || eof_) return false;
+        if (len == 0) return true;
+        if (!data) return false;
+
+        const size_t maxMsg = streamSizes_.cbMaximumMessage ? streamSizes_.cbMaximumMessage : 16384;
+        const size_t headerSz = streamSizes_.cbHeader;
+        const size_t trailerSz = streamSizes_.cbTrailer;
+        std::vector<uint8_t> record(headerSz + maxMsg + trailerSz);
+        const int effTimeoutMs = (timeoutMs < 0) ? timeoutMs_ : timeoutMs;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(effTimeoutMs);
+
+        size_t offset = 0;
+        while (offset < len) {
+            const size_t chunk = std::min(len - offset, maxMsg);
+            memcpy(record.data() + headerSz, data + offset, chunk);
+
+            SecBuffer buffers[4]{};
+            buffers[0].BufferType = SECBUFFER_STREAM_HEADER;
+            buffers[0].cbBuffer = static_cast<ULONG>(headerSz);
+            buffers[0].pvBuffer = record.data();
+            buffers[1].BufferType = SECBUFFER_DATA;
+            buffers[1].cbBuffer = static_cast<ULONG>(chunk);
+            buffers[1].pvBuffer = record.data() + headerSz;
+            buffers[2].BufferType = SECBUFFER_STREAM_TRAILER;
+            buffers[2].cbBuffer = static_cast<ULONG>(trailerSz);
+            buffers[2].pvBuffer = record.data() + headerSz + chunk;
+            buffers[3].BufferType = SECBUFFER_EMPTY;
+
+            SecBufferDesc desc{SECBUFFER_VERSION, 4, buffers};
+            const SECURITY_STATUS st = EncryptMessage(&ctx_, 0, &desc, 0);
+            if (st != SEC_E_OK) {
+                lastSecStatus_ = st;
+                return false;
+            }
+            const size_t wireLen =
+                size_t(buffers[0].cbBuffer) + size_t(buffers[1].cbBuffer) + size_t(buffers[2].cbBuffer);
+            int wsaErr = 0;
+            if (!detail::SendAllRaw(sock_, record.data(), wireLen, deadline, cancelFlag_, &wsaErr)) {
+                if (wsaErr != 0) lastWsaError_ = wsaErr;
+                return false;
+            }
+            offset += chunk;
+        }
+        return true;
+    }
+
+    void Shutdown() {
+        const bool cancelled = cancelFlag_ && cancelFlag_->load(std::memory_order_acquire);
+        if (!cancelled && connected_ && haveCtx_ && sock_ != INVALID_SOCKET && !eof_) {
+            DWORD shutType = SCHANNEL_SHUTDOWN;
+            SecBuffer ctrlBuf{sizeof(shutType), SECBUFFER_TOKEN, &shutType};
+            SecBufferDesc ctrlDesc{SECBUFFER_VERSION, 1, &ctrlBuf};
+            if (ApplyControlToken(&ctx_, &ctrlDesc) == SEC_E_OK) {
+                SecBuffer outBuf{0, SECBUFFER_TOKEN, nullptr};
+                SecBufferDesc outDesc{SECBUFFER_VERSION, 1, &outBuf};
+                DWORD outAttrs = 0;
+                TimeStamp expiry{};
+                const ULONG flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT |
+                                    ISC_REQ_CONFIDENTIALITY | ISC_REQ_EXTENDED_ERROR |
+                                    ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM |
+                                    ISC_REQ_MANUAL_CRED_VALIDATION;
+                const SECURITY_STATUS st = InitializeSecurityContextW(
+                    &cred_, &ctx_, nullptr, flags, 0, 0, nullptr, 0, &ctx_, &outDesc, &outAttrs, &expiry);
+                if ((st == SEC_E_OK || st == SEC_I_CONTEXT_EXPIRED || st == SEC_I_CONTINUE_NEEDED) &&
+                    outBuf.pvBuffer && outBuf.cbBuffer > 0) {
+                    const auto shortDeadline =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                    detail::SendAllRaw(sock_, static_cast<const uint8_t*>(outBuf.pvBuffer),
+                                       outBuf.cbBuffer, shortDeadline);
+                }
+                if (outBuf.pvBuffer) FreeContextBuffer(outBuf.pvBuffer);
+            }
+        }
+        if (haveCtx_) {
+            DeleteSecurityContext(&ctx_);
+            haveCtx_ = false;
+        }
+        if (haveCred_) {
+            FreeCredentialsHandle(&cred_);
+            haveCred_ = false;
+        }
+        encBuf_.clear();
+        plainBuf_.clear();
+        plainOffset_ = 0;
+        streamSizes_ = {};
+        connected_ = false;
+        eof_ = false;
+        sock_ = INVALID_SOCKET;
+    }
+
+   private:
+    void ShiftExtraBuffer(const SecBuffer* buffers, int count, bool clearIfNone) {
+        for (int i = 0; i < count; ++i) {
+            if (buffers[i].BufferType == SECBUFFER_EXTRA && buffers[i].cbBuffer > 0) {
+                const size_t extraLen = buffers[i].cbBuffer;
+                if (extraLen < encBuf_.size()) {
+                    const size_t consume = encBuf_.size() - extraLen;
+                    memmove(encBuf_.data(), encBuf_.data() + consume, extraLen);
+                    encBuf_.resize(extraLen);
+                }
+                return;
+            }
+        }
+        if (clearIfNone) {
+            encBuf_.clear();
+        }
+    }
+
+    bool RefreshStreamSizesAndPeerCert(bool initial) {
+        SECURITY_STATUS st = QueryContextAttributesW(&ctx_, SECPKG_ATTR_STREAM_SIZES, &streamSizes_);
+        if (st != SEC_E_OK) {
+            lastSecStatus_ = st;
+            return false;
+        }
+        PCCERT_CONTEXT serverCert = nullptr;
+        st = QueryContextAttributesW(&ctx_, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &serverCert);
+        if (st != SEC_E_OK || !serverCert) {
+            if (serverCert) CertFreeCertificateContext(serverCert);
+            lastSecStatus_ = (st != SEC_E_OK) ? st : SEC_E_CERT_UNKNOWN;
+            return false;
+        }
+        if (!serverCert->pbCertEncoded || serverCert->cbCertEncoded == 0) {
+            CertFreeCertificateContext(serverCert);
+            lastSecStatus_ = SEC_E_CERT_UNKNOWN;
+            return false;
+        }
+        const std::string fp = Sha256Hex(serverCert->pbCertEncoded, serverCert->cbCertEncoded);
+        CertFreeCertificateContext(serverCert);
+        if (fp.size() != 64) {
+            lastSecStatus_ = SEC_E_INTERNAL_ERROR;
+            return false;
+        }
+        if (initial) {
+            peerFingerprintHex_ = fp;
+        } else if (!detail::ConstantTimeEqual(peerFingerprintHex_, fp)) {
+            lastSecStatus_ = SEC_E_UNTRUSTED_ROOT;
+            return false;
+        }
+        return true;
+    }
+
+    bool RunHandshakeLoop(std::chrono::steady_clock::time_point deadline, bool initialCall) {
+        constexpr size_t kMaxHandshakeBytes = 256 * 1024;
+        const ULONG reqFlags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT |
+                               ISC_REQ_CONFIDENTIALITY | ISC_REQ_EXTENDED_ERROR |
+                               ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM |
+                               ISC_REQ_MANUAL_CRED_VALIDATION;
+        uint8_t recvTmp[16384];
+        bool firstClientHello = initialCall;
+        bool needRecv = !initialCall && encBuf_.empty();
+
+        for (;;) {
+            if (cancelFlag_ && cancelFlag_->load(std::memory_order_acquire)) {
+                return false;
+            }
+            if (needRecv) {
+                if (encBuf_.size() >= kMaxHandshakeBytes) {
+                    lastSecStatus_ = SEC_E_BUFFER_TOO_SMALL;
+                    return false;
+                }
+                int wsaErr = 0;
+                const int n = detail::RecvSomeRaw(sock_, recvTmp, int(sizeof(recvTmp)), deadline, cancelFlag_, &wsaErr);
+                if (n <= 0) {
+                    if (wsaErr != 0) lastWsaError_ = wsaErr;
+                    if (n == 0) lastSecStatus_ = SEC_E_INCOMPLETE_MESSAGE;
+                    return false;
+                }
+                encBuf_.insert(encBuf_.end(), recvTmp, recvTmp + n);
+                needRecv = false;
+            }
+
+            SecBuffer inBuffers[2]{};
+            SecBufferDesc inDesc{SECBUFFER_VERSION, 2, inBuffers};
+            SecBufferDesc* pInDesc = nullptr;
+            if (!firstClientHello) {
+                inBuffers[0].BufferType = SECBUFFER_TOKEN;
+                inBuffers[0].cbBuffer = static_cast<ULONG>(encBuf_.size());
+                inBuffers[0].pvBuffer = encBuf_.data();
+                inBuffers[1].BufferType = SECBUFFER_EMPTY;
+                inBuffers[1].cbBuffer = 0;
+                inBuffers[1].pvBuffer = nullptr;
+                pInDesc = &inDesc;
+            }
+
+            SecBuffer outBuf{0, SECBUFFER_TOKEN, nullptr};
+            SecBufferDesc outDesc{SECBUFFER_VERSION, 1, &outBuf};
+            DWORD outAttrs = 0;
+            TimeStamp expiry{};
+
+            // pszTargetName = nullptr omits IP-literal SNI so rustls on iOS/Android accepts the ClientHello.
+            const SECURITY_STATUS st = InitializeSecurityContextW(
+                &cred_, haveCtx_ ? &ctx_ : nullptr, nullptr, reqFlags, 0, 0,
+                pInDesc, 0, &ctx_, &outDesc, &outAttrs, &expiry);
+
+            if (st == SEC_E_OK || st == SEC_I_CONTINUE_NEEDED ||
+                st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                haveCtx_ = true;
+            }
+
+            if (st == SEC_I_COMPLETE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                const SECURITY_STATUS compSt = CompleteAuthToken(&ctx_, &outDesc);
+                if (compSt != SEC_E_OK) {
+                    if (outBuf.pvBuffer) FreeContextBuffer(outBuf.pvBuffer);
+                    lastSecStatus_ = compSt;
+                    return false;
+                }
+            }
+
+            if (outBuf.pvBuffer && outBuf.cbBuffer > 0) {
+                int wsaErr = 0;
+                const bool sent = detail::SendAllRaw(
+                    sock_, static_cast<const uint8_t*>(outBuf.pvBuffer),
+                    outBuf.cbBuffer, deadline, cancelFlag_, &wsaErr);
+                FreeContextBuffer(outBuf.pvBuffer);
+                if (!sent) {
+                    if (wsaErr != 0) lastWsaError_ = wsaErr;
+                    return false;
+                }
+            } else if (outBuf.pvBuffer) {
+                FreeContextBuffer(outBuf.pvBuffer);
+            }
+
+            if (firstClientHello) {
+                firstClientHello = false;
+                if (st == SEC_E_OK || st == SEC_I_COMPLETE_NEEDED) {
+                    return true;
+                }
+                if (st == SEC_I_CONTINUE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                    needRecv = true;
+                    continue;
+                }
+                lastSecStatus_ = st;
+                return false;
+            }
+
+            if (st == SEC_E_INCOMPLETE_MESSAGE) {
+                needRecv = true;
+                continue;
+            }
+
+            // Preserve SECBUFFER_EXTRA trailing bytes even when SEC_E_OK completes the handshake.
+            const size_t prevEncSize = encBuf_.size();
+            ShiftExtraBuffer(inBuffers, 2, true);
+
+            if (st == SEC_E_OK || st == SEC_I_COMPLETE_NEEDED) {
+                return true;
+            }
+            if (st == SEC_I_CONTINUE_NEEDED || st == SEC_I_COMPLETE_AND_CONTINUE) {
+                needRecv = encBuf_.empty() || (encBuf_.size() == prevEncSize);
+                continue;
+            }
+            lastSecStatus_ = st;
+            return false;
+        }
+    }
+
+    SOCKET sock_ = INVALID_SOCKET;
+    int timeoutMs_ = 10000;
+    const std::atomic<bool>* cancelFlag_ = nullptr;
+    CredHandle cred_{};
+    CtxtHandle ctx_{};
+    SecPkgContext_StreamSizes streamSizes_{};
+    bool haveCred_ = false;
+    bool haveCtx_ = false;
+    bool connected_ = false;
+    bool eof_ = false;
+    std::string peerFingerprintHex_;
+    SECURITY_STATUS lastSecStatus_ = SEC_E_OK;
+    int lastWsaError_ = 0;
+    std::vector<uint8_t> encBuf_;
+    std::vector<uint8_t> plainBuf_;
+    size_t plainOffset_ = 0;
+};
+
+struct OutboundHttpResponse {
+    int statusCode = 0;
+    std::string body;
+    std::vector<std::pair<std::string, std::string>> headers;
+};
+
+enum class OutboundHttpError {
+    None,
+    Cancelled,
+    ConnectRefused,
+    ConnectTimeout,
+    ConnectFailed,
+    TlsHandshakeFailed,
+    CertPinMismatch,
+    WriteFailed,
+    ReadFailed,
+    ProtocolError
+};
+
+struct OutboundHttpResult {
+    OutboundHttpError error = OutboundHttpError::None;
+    int wsaError = 0;
+    SECURITY_STATUS secStatus = SEC_E_OK;
+    std::string peerFingerprintHex;
+    OutboundHttpResponse response;
+};
+
+inline std::wstring FormatOutboundHttpError(const OutboundHttpResult& res) {
+    switch (res.error) {
+        case OutboundHttpError::None:
+            return L"";
+        case OutboundHttpError::Cancelled:
+            return L"Transfer cancelled.";
+        case OutboundHttpError::ConnectRefused: {
+            const int code = res.wsaError ? res.wsaError : WSAECONNREFUSED;
+            return L"Connection refused (" + std::to_wstring(code) +
+                   L"). Check that LocalSend is open and allowing incoming transfers.";
+        }
+        case OutboundHttpError::ConnectTimeout:
+            return L"Connection timed out. Check Wi-Fi and firewall settings.";
+        case OutboundHttpError::ConnectFailed:
+            return res.wsaError
+                       ? (L"Failed to connect to recipient (WSA " + std::to_wstring(res.wsaError) + L").")
+                       : L"Failed to connect to recipient.";
+        case OutboundHttpError::TlsHandshakeFailed: {
+            wchar_t hexBuf[16] = {};
+            swprintf(hexBuf, 16, L"0x%08lX", static_cast<unsigned long>(res.secStatus));
+            if (res.wsaError != 0) {
+                return std::wstring(L"TLS handshake failed (") + hexBuf +
+                       L", WSA " + std::to_wstring(res.wsaError) + L").";
+            }
+            return std::wstring(L"TLS handshake failed (") + hexBuf + L").";
+        }
+        case OutboundHttpError::CertPinMismatch:
+            return L"Certificate verification failed: recipient fingerprint mismatch.";
+        case OutboundHttpError::WriteFailed:
+            return res.wsaError
+                       ? (L"Failed to send data to recipient (WSA " + std::to_wstring(res.wsaError) + L").")
+                       : L"Failed to send data to recipient.";
+        case OutboundHttpError::ReadFailed:
+            return res.wsaError
+                       ? (L"Recipient disconnected or timed out (WSA " + std::to_wstring(res.wsaError) + L").")
+                       : L"Recipient disconnected or timed out.";
+        case OutboundHttpError::ProtocolError:
+            return L"Invalid HTTP response from recipient.";
+    }
+    return L"Transfer failed.";
+}
+
+namespace detail {
+
+inline SOCKET ConnectTcpWithTimeout(const std::string& ip,
+                                    uint16_t port,
+                                    int timeoutMs,
+                                    const std::atomic<bool>* cancelFlag,
+                                    int* outWsaErr) {
+    if (outWsaErr) *outWsaErr = 0;
+    in_addr addr4{};
+    if (port == 0 || !ParseIpv4String(ip, &addr4)) {
+        if (outWsaErr) *outWsaErr = WSAEINVAL;
+        return INVALID_SOCKET;
+    }
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        return INVALID_SOCKET;
+    }
+
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == INVALID_SOCKET) {
+        if (outWsaErr) *outWsaErr = WSAGetLastError();
+        return INVALID_SOCKET;
+    }
+
+    u_long nonBlocking = 1;
+    if (ioctlsocket(sock, FIONBIO, &nonBlocking) != 0) {
+        if (outWsaErr) *outWsaErr = WSAGetLastError();
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr = addr4;
+    dst.sin_port = htons(port);
+
+    const int rc = connect(sock, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    if (rc != 0) {
+        const int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+            if (outWsaErr) *outWsaErr = err;
+            closesocket(sock);
+            return INVALID_SOCKET;
+        }
+
+        const int effTimeoutMs = (timeoutMs > 0) ? timeoutMs : 5000;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(effTimeoutMs);
+        for (;;) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                closesocket(sock);
+                return INVALID_SOCKET;
+            }
+            int remMs = 0;
+            if (!RemainingMsPositive(deadline, &remMs)) {
+                if (outWsaErr) *outWsaErr = WSAETIMEDOUT;
+                closesocket(sock);
+                return INVALID_SOCKET;
+            }
+            if (remMs > 50) remMs = 50;
+
+            fd_set writeFds{};
+            fd_set exceptFds{};
+            FD_ZERO(&writeFds);
+            FD_ZERO(&exceptFds);
+            FD_SET(sock, &writeFds);
+            FD_SET(sock, &exceptFds);
+            timeval tv{};
+            tv.tv_sec = remMs / 1000;
+            tv.tv_usec = (remMs % 1000) * 1000;
+
+            const int sel = select(0, nullptr, &writeFds, &exceptFds, &tv);
+            if (sel < 0) {
+                const int selErr = WSAGetLastError();
+                if (selErr == WSAEINTR) continue;
+                if (outWsaErr) *outWsaErr = selErr;
+                closesocket(sock);
+                return INVALID_SOCKET;
+            }
+            if (sel == 0) continue;
+
+            int soErr = 0;
+            int soErrLen = sizeof(soErr);
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soErrLen) != 0) {
+                if (outWsaErr) *outWsaErr = WSAGetLastError();
+                closesocket(sock);
+                return INVALID_SOCKET;
+            }
+            if (soErr != 0) {
+                if (outWsaErr) *outWsaErr = soErr;
+                closesocket(sock);
+                return INVALID_SOCKET;
+            }
+            if (FD_ISSET(sock, &exceptFds)) {
+                if (outWsaErr) *outWsaErr = WSAECONNREFUSED;
+                closesocket(sock);
+                return INVALID_SOCKET;
+            }
+            if (!FD_ISSET(sock, &writeFds)) {
+                continue;
+            }
+            break;
+        }
+    }
+
+    u_long blocking = 0;
+    ioctlsocket(sock, FIONBIO, &blocking);
+    BOOL nodelay = TRUE;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    return sock;
+}
+
+struct OutboundStream {
+    std::function<int(uint8_t* out, int maxBytes, int timeoutMs)> read;
+    std::function<bool(const uint8_t* data, size_t len, int timeoutMs)> writeAll;
+};
+
+struct ParsedHttpResponseHead {
+    int statusCode = 0;
+    std::vector<std::pair<std::string, std::string>> headers;
+    uint64_t contentLength = 0;
+    bool hasContentLength = false;
+    bool hasTransferEncoding = false;
+    bool invalidTransferEncoding = false;
+    bool chunked = false;
+};
+
+inline bool ParseHttpResponseHead(std::string_view rawHead, ParsedHttpResponseHead* out) {
+    if (!out || rawHead.empty()) return false;
+    *out = ParsedHttpResponseHead{};
+
+    const size_t lineEnd = rawHead.find("\r\n");
+    if (lineEnd == std::string_view::npos) return false;
+    const std::string_view statusLine = rawHead.substr(0, lineEnd);
+    if (statusLine.size() < 12) return false;
+    if (!statusLine.starts_with("HTTP/1.0 ") && !statusLine.starts_with("HTTP/1.1 ")) return false;
+    const char d0 = statusLine[9];
+    const char d1 = statusLine[10];
+    const char d2 = statusLine[11];
+    if (d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9') return false;
+    if (statusLine.size() > 12 && statusLine[12] != ' ') return false;
+    out->statusCode = (d0 - '0') * 100 + (d1 - '0') * 10 + (d2 - '0');
+
+    std::vector<std::string> transferCodings;
+    size_t pos = lineEnd + 2;
+    while (pos < rawHead.size()) {
+        size_t next = rawHead.find("\r\n", pos);
+        if (next == std::string_view::npos) next = rawHead.size();
+        const std::string_view line = rawHead.substr(pos, next - pos);
+        pos = (next == rawHead.size()) ? rawHead.size() : next + 2;
+
+        if (line.empty()) break;
+        if (line.find('\r') != std::string_view::npos || line.find('\n') != std::string_view::npos) {
+            return false;
+        }
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos || colon == 0) return false;
+        const std::string_view rawName = line.substr(0, colon);
+        for (char c : rawName) {
+            if (c == ' ' || c == '\t') return false;
+        }
+        std::string name = ToLowerAscii(rawName);
+        std::string value = TrimOws(line.substr(colon + 1));
+
+        if (name == "content-length") {
+            uint64_t parsedLen = 0;
+            if (!ParseUint64Strict(value, &parsedLen)) return false;
+            if (out->hasContentLength && out->contentLength != parsedLen) return false;
+            out->hasContentLength = true;
+            out->contentLength = parsedLen;
+        } else if (name == "transfer-encoding") {
+            out->hasTransferEncoding = true;
+            size_t tPos = 0;
+            bool sawTokenInLine = false;
+            while (tPos <= value.size()) {
+                size_t comma = value.find(',', tPos);
+                if (comma == std::string::npos) comma = value.size();
+                std::string token = ToLowerAscii(TrimOws(std::string_view(value).substr(tPos, comma - tPos)));
+                if (token.empty()) {
+                    out->invalidTransferEncoding = true;
+                } else {
+                    sawTokenInLine = true;
+                    transferCodings.push_back(std::move(token));
+                }
+                if (comma == value.size()) break;
+                tPos = comma + 1;
+            }
+            if (!sawTokenInLine) out->invalidTransferEncoding = true;
+        }
+        out->headers.emplace_back(std::move(name), std::move(value));
+    }
+
+    if (out->hasTransferEncoding) {
+        size_t chunkedCount = 0;
+        for (size_t i = 0; i < transferCodings.size(); ++i) {
+            if (transferCodings[i] == "chunked") {
+                ++chunkedCount;
+                if (chunkedCount > 1 || i + 1 != transferCodings.size()) {
+                    out->invalidTransferEncoding = true;
+                }
+            } else {
+                out->invalidTransferEncoding = true;
+            }
+        }
+        if (transferCodings.empty()) {
+            out->invalidTransferEncoding = true;
+        }
+        if (chunkedCount > 0 && !transferCodings.empty() && transferCodings.back() == "chunked") {
+            out->chunked = true;
+        }
     }
     return true;
 }
 
-inline DWORD WinHttpReadStatusCode(HINTERNET hRequest) {
-    DWORD status = 0;
-    DWORD statusSz = sizeof(status);
-    if (!WinHttpQueryHeaders(hRequest,
-                             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX,
-                             &status, &statusSz, WINHTTP_NO_HEADER_INDEX)) {
-        return 0;
+inline bool ReadHttpResponse(OutboundStream& stream,
+                             int ioTimeoutMs,
+                             size_t maxBodyBytes,
+                             const std::atomic<bool>* cancelFlag,
+                             OutboundHttpResponse* outResp,
+                             OutboundHttpError* outErr) {
+    if (outErr) *outErr = OutboundHttpError::ProtocolError;
+    if (!outResp || !stream.read) return false;
+    *outResp = OutboundHttpResponse{};
+
+    constexpr size_t kMaxRespHeaderBytes = 64 * 1024;
+    constexpr int kMaxInterimResponses = 8;
+    const int effTimeoutMs = (ioTimeoutMs > 0) ? ioTimeoutMs : 15000;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(effTimeoutMs);
+
+    auto remainingReadMs = [&]() -> int {
+        int rem = 0;
+        if (!RemainingMsPositive(deadline, &rem)) return 0;
+        return rem;
+    };
+
+    std::string rawBuf;
+    uint8_t tmp[8192];
+    ParsedHttpResponseHead head;
+    std::string extraBody;
+    int skippedInterim = 0;
+
+    for (;;) {
+        const size_t sep = rawBuf.find("\r\n\r\n");
+        if (sep != std::string::npos) {
+            if (sep + 4 > kMaxRespHeaderBytes) {
+                if (outErr) *outErr = OutboundHttpError::ProtocolError;
+                return false;
+            }
+            const std::string_view rawHead(rawBuf.data(), sep + 4);
+            if (!ParseHttpResponseHead(rawHead, &head)) {
+                if (outErr) *outErr = OutboundHttpError::ProtocolError;
+                return false;
+            }
+            rawBuf.erase(0, sep + 4);
+            if (head.statusCode >= 100 && head.statusCode < 200 && head.statusCode != 101) {
+                if (++skippedInterim > kMaxInterimResponses) {
+                    if (outErr) *outErr = OutboundHttpError::ProtocolError;
+                    return false;
+                }
+                continue;
+            }
+            extraBody = std::move(rawBuf);
+            break;
+        }
+        if (rawBuf.size() >= kMaxRespHeaderBytes) {
+            if (outErr) *outErr = OutboundHttpError::ProtocolError;
+            return false;
+        }
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+            if (outErr) *outErr = OutboundHttpError::Cancelled;
+            return false;
+        }
+        const int remMs = remainingReadMs();
+        if (remMs <= 0) {
+            if (outErr) *outErr = OutboundHttpError::ReadFailed;
+            return false;
+        }
+        const int n = stream.read(tmp, static_cast<int>(sizeof(tmp)), remMs);
+        if (n <= 0) {
+            if (outErr) {
+                *outErr = (cancelFlag && cancelFlag->load(std::memory_order_acquire))
+                              ? OutboundHttpError::Cancelled
+                              : OutboundHttpError::ReadFailed;
+            }
+            return false;
+        }
+        rawBuf.append(reinterpret_cast<const char*>(tmp), static_cast<size_t>(n));
     }
-    return status;
+
+    outResp->statusCode = head.statusCode;
+    outResp->headers = std::move(head.headers);
+
+    if (head.invalidTransferEncoding) {
+        if (outErr) *outErr = OutboundHttpError::ProtocolError;
+        return false;
+    }
+
+    // 204 and 304 responses never carry a message body.
+    if (head.statusCode == 204 || head.statusCode == 304) {
+        if (outErr) *outErr = OutboundHttpError::None;
+        return true;
+    }
+
+    if (head.chunked) {
+        ChunkedBodyDecoder dec;
+        bool overflow = false;
+        auto appendChunk = [&](const uint8_t* p, size_t len) -> bool {
+            if (outResp->body.size() + len > maxBodyBytes) {
+                overflow = true;
+                return false;
+            }
+            outResp->body.append(reinterpret_cast<const char*>(p), len);
+            return true;
+        };
+        auto feedRes = ChunkedBodyDecoder::FeedResult::NeedMore;
+        if (!extraBody.empty()) {
+            feedRes = dec.Feed(reinterpret_cast<const uint8_t*>(extraBody.data()), extraBody.size(), appendChunk);
+        }
+        while (feedRes == ChunkedBodyDecoder::FeedResult::NeedMore) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                if (outErr) *outErr = OutboundHttpError::Cancelled;
+                return false;
+            }
+            const int remMs = remainingReadMs();
+            if (remMs <= 0) {
+                if (outErr) *outErr = OutboundHttpError::ReadFailed;
+                return false;
+            }
+            const int n = stream.read(tmp, static_cast<int>(sizeof(tmp)), remMs);
+            if (n <= 0) {
+                if (outErr) {
+                    *outErr = (cancelFlag && cancelFlag->load(std::memory_order_acquire))
+                                  ? OutboundHttpError::Cancelled
+                                  : OutboundHttpError::ReadFailed;
+                }
+                return false;
+            }
+            feedRes = dec.Feed(tmp, static_cast<size_t>(n), appendChunk);
+        }
+        if (feedRes != ChunkedBodyDecoder::FeedResult::Done || overflow) {
+            if (outErr) *outErr = OutboundHttpError::ProtocolError;
+            return false;
+        }
+        if (outErr) *outErr = OutboundHttpError::None;
+        return true;
+    }
+
+    if (head.hasContentLength) {
+        if (head.contentLength > maxBodyBytes) {
+            if (outErr) *outErr = OutboundHttpError::ProtocolError;
+            return false;
+        }
+        const size_t targetLen = static_cast<size_t>(head.contentLength);
+        const size_t takeExtra = std::min(extraBody.size(), targetLen);
+        outResp->body.append(extraBody.data(), takeExtra);
+        while (outResp->body.size() < targetLen) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                if (outErr) *outErr = OutboundHttpError::Cancelled;
+                return false;
+            }
+            const int remMs = remainingReadMs();
+            if (remMs <= 0) {
+                if (outErr) *outErr = OutboundHttpError::ReadFailed;
+                return false;
+            }
+            const int want = static_cast<int>(std::min<size_t>(sizeof(tmp), targetLen - outResp->body.size()));
+            const int n = stream.read(tmp, want, remMs);
+            if (n <= 0) {
+                if (outErr) {
+                    *outErr = (cancelFlag && cancelFlag->load(std::memory_order_acquire))
+                                  ? OutboundHttpError::Cancelled
+                                  : OutboundHttpError::ReadFailed;
+                }
+                return false;
+            }
+            outResp->body.append(reinterpret_cast<const char*>(tmp), static_cast<size_t>(n));
+        }
+        if (outErr) *outErr = OutboundHttpError::None;
+        return true;
+    }
+
+    // Close-delimited EOF body
+    if (extraBody.size() > maxBodyBytes) {
+        if (outErr) *outErr = OutboundHttpError::ProtocolError;
+        return false;
+    }
+    outResp->body = std::move(extraBody);
+    for (;;) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+            if (outErr) *outErr = OutboundHttpError::Cancelled;
+            return false;
+        }
+        const int remMs = remainingReadMs();
+        if (remMs <= 0) {
+            if (outErr) *outErr = OutboundHttpError::ReadFailed;
+            return false;
+        }
+        const int n = stream.read(tmp, static_cast<int>(sizeof(tmp)), remMs);
+        if (n < 0) {
+            if (outErr) {
+                *outErr = (cancelFlag && cancelFlag->load(std::memory_order_acquire))
+                              ? OutboundHttpError::Cancelled
+                              : OutboundHttpError::ReadFailed;
+            }
+            return false;
+        }
+        if (n == 0) break;
+        if (outResp->body.size() + static_cast<size_t>(n) > maxBodyBytes) {
+            if (outErr) *outErr = OutboundHttpError::ProtocolError;
+            return false;
+        }
+        outResp->body.append(reinterpret_cast<const char*>(tmp), static_cast<size_t>(n));
+    }
+    if (outErr) *outErr = OutboundHttpError::None;
+    return true;
 }
 
-inline bool WinHttpReadBodyLimited(HINTERNET hRequest,
-                                   size_t maxBytes,
-                                   std::string* out,
-                                   const std::atomic<bool>* cancelFlag = nullptr) {
-    if (!out) return false;
-    out->clear();
-    uint8_t buf[8192];
-    for (;;) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
-        DWORD got = 0;
-        if (!WinHttpReadData(hRequest, buf, sizeof(buf), &got)) return false;
-        if (got == 0) return true;
-        if (out->size() + got > maxBytes) return false;
-        out->append(reinterpret_cast<const char*>(buf), got);
+struct OutboundHttpRequest {
+    std::string ip;
+    uint16_t port = 0;
+    bool useHttps = true;
+    std::string expectedFingerprint;  // Verified BEFORE first HTTP byte when useHttps && non-empty.
+    std::string method = "POST";
+    std::string path = "/";
+    std::vector<std::pair<std::string, std::string>> headers;
+    uint64_t contentLength = 0;
+    bool hasBody = false;
+    std::string inlineBody;
+    std::function<bool(const std::function<bool(const uint8_t*, size_t)>& writeChunk,
+                       OutboundHttpError* outErr)> writeBody;
+    int connectTimeoutMs = 5000;
+    int ioTimeoutMs = 15000;
+    size_t maxResponseBytes = kMaxPrepareJsonBytes;
+    const std::atomic<bool>* cancelFlag = nullptr;
+    std::function<bool(SOCKET)> onSocketOpen;
+    std::function<void(SOCKET)> onSocketClose;
+};
+
+inline OutboundHttpResult ExecuteOutboundHttp(const OutboundHttpRequest& req) {
+    OutboundHttpResult res;
+    if (req.ip.empty() || req.port == 0) {
+        res.error = OutboundHttpError::ConnectFailed;
+        res.wsaError = WSAEINVAL;
+        return res;
     }
+    const bool hasPin = req.useHttps && !req.expectedFingerprint.empty();
+    if (hasPin && !IsHexOfLength(req.expectedFingerprint, 64)) {
+        res.error = OutboundHttpError::CertPinMismatch;
+        return res;
+    }
+    auto isCancelled = [&]() -> bool {
+        return req.cancelFlag && req.cancelFlag->load(std::memory_order_acquire);
+    };
+    if (isCancelled()) {
+        res.error = OutboundHttpError::Cancelled;
+        return res;
+    }
+
+    int wsaErr = 0;
+    SOCKET sock = ConnectTcpWithTimeout(req.ip, req.port, req.connectTimeoutMs, req.cancelFlag, &wsaErr);
+    if (sock == INVALID_SOCKET) {
+        if (isCancelled()) {
+            res.error = OutboundHttpError::Cancelled;
+        } else if (wsaErr == WSAECONNREFUSED) {
+            res.error = OutboundHttpError::ConnectRefused;
+            res.wsaError = wsaErr;
+        } else if (wsaErr == WSAETIMEDOUT) {
+            res.error = OutboundHttpError::ConnectTimeout;
+            res.wsaError = wsaErr;
+        } else {
+            res.error = OutboundHttpError::ConnectFailed;
+            res.wsaError = wsaErr;
+        }
+        return res;
+    }
+
+    if (req.onSocketOpen && !req.onSocketOpen(sock)) {
+        closesocket(sock);
+        res.error = OutboundHttpError::Cancelled;
+        return res;
+    }
+
+    auto closeSocket = [&]() {
+        if (sock != INVALID_SOCKET) {
+            if (req.onSocketClose) req.onSocketClose(sock);
+            closesocket(sock);
+            sock = INVALID_SOCKET;
+        }
+    };
+
+    SchannelClientSession tls;
+    int rawLastWsaErr = 0;
+    OutboundStream stream;
+
+    if (req.useHttps) {
+        tls.SetCancelFlag(req.cancelFlag);
+        const int hsTimeoutMs = std::max(
+            req.connectTimeoutMs > 0 ? req.connectTimeoutMs : 5000,
+            std::min(req.ioTimeoutMs > 0 ? req.ioTimeoutMs : 5000, 10000));
+        if (!tls.ConnectAndHandshake(sock, hsTimeoutMs)) {
+            if (isCancelled()) {
+                res.error = OutboundHttpError::Cancelled;
+            } else {
+                res.error = OutboundHttpError::TlsHandshakeFailed;
+                res.secStatus = tls.LastSecurityStatus();
+                res.wsaError = tls.LastWsaError();
+            }
+            tls.Shutdown();
+            closeSocket();
+            return res;
+        }
+        res.peerFingerprintHex = tls.PeerFingerprintHex();
+
+        // Pre-first-byte pinning: zero HTTP bytes (?pin=..., JSON, file data) leave on mismatch.
+        if (hasPin) {
+            const std::string actualLower = ToLowerAscii(res.peerFingerprintHex);
+            const std::string expectedLower = ToLowerAscii(req.expectedFingerprint);
+            if (!ConstantTimeEqual(actualLower, expectedLower)) {
+                res.error = isCancelled() ? OutboundHttpError::Cancelled
+                                          : OutboundHttpError::CertPinMismatch;
+                tls.Shutdown();
+                closeSocket();
+                return res;
+            }
+        }
+
+        stream.read = [&tls](uint8_t* out, int maxBytes, int timeoutMs) -> int {
+            return tls.Read(out, maxBytes, timeoutMs);
+        };
+        stream.writeAll = [&tls](const uint8_t* data, size_t len, int timeoutMs) -> bool {
+            return tls.WriteAll(data, len, timeoutMs);
+        };
+    } else {
+        stream.read = [sock, &req, &rawLastWsaErr](uint8_t* out, int maxBytes, int timeoutMs) -> int {
+            const auto dl = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 15000);
+            int err = 0;
+            const int n = RecvSomeRaw(sock, out, maxBytes, dl, req.cancelFlag, &err);
+            if (err != 0) rawLastWsaErr = err;
+            return n;
+        };
+        stream.writeAll = [sock, &req, &rawLastWsaErr](const uint8_t* data, size_t len, int timeoutMs) -> bool {
+            const auto dl = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 15000);
+            int err = 0;
+            const bool ok = SendAllRaw(sock, data, len, dl, req.cancelFlag, &err);
+            if (!ok && err != 0) rawLastWsaErr = err;
+            return ok;
+        };
+    }
+
+    if (isCancelled()) {
+        res.error = OutboundHttpError::Cancelled;
+        if (req.useHttps) tls.Shutdown();
+        closeSocket();
+        return res;
+    }
+
+    const uint64_t bodyLen = req.hasBody
+                                 ? (req.writeBody ? req.contentLength : static_cast<uint64_t>(req.inlineBody.size()))
+                                 : 0;
+    std::string head;
+    head.reserve(256);
+    head += req.method;
+    head += ' ';
+    head += req.path;
+    head += " HTTP/1.1\r\nHost: ";
+    head += req.ip;
+    head += ':';
+    head += std::to_string(req.port);
+    head += "\r\n";
+    bool hasContentLengthHdr = false;
+    for (const auto& kv : req.headers) {
+        if (ToLowerAscii(kv.first) == "content-length") hasContentLengthHdr = true;
+        head += kv.first;
+        head += ": ";
+        head += kv.second;
+        head += "\r\n";
+    }
+    if (!hasContentLengthHdr && (req.hasBody || req.method == "POST")) {
+        head += "Content-Length: ";
+        head += std::to_string(bodyLen);
+        head += "\r\n";
+    }
+    head += "Connection: close\r\n\r\n";
+
+    const int effIoTimeoutMs = (req.ioTimeoutMs > 0) ? req.ioTimeoutMs : 15000;
+    if (!stream.writeAll(reinterpret_cast<const uint8_t*>(head.data()), head.size(), effIoTimeoutMs)) {
+        res.error = isCancelled() ? OutboundHttpError::Cancelled : OutboundHttpError::WriteFailed;
+        res.wsaError = req.useHttps ? tls.LastWsaError() : rawLastWsaErr;
+        if (req.useHttps) tls.Shutdown();
+        closeSocket();
+        return res;
+    }
+
+    if (req.hasBody) {
+        if (req.writeBody) {
+            OutboundHttpError bodyErr = OutboundHttpError::WriteFailed;
+            auto writeChunk = [&](const uint8_t* p, size_t n) -> bool {
+                return stream.writeAll(p, n, effIoTimeoutMs);
+            };
+            if (!req.writeBody(writeChunk, &bodyErr)) {
+                res.error = isCancelled() ? OutboundHttpError::Cancelled : bodyErr;
+                res.wsaError = req.useHttps ? tls.LastWsaError() : rawLastWsaErr;
+                if (req.useHttps) tls.Shutdown();
+                closeSocket();
+                return res;
+            }
+        } else if (!req.inlineBody.empty()) {
+            size_t off = 0;
+            while (off < req.inlineBody.size()) {
+                if (isCancelled()) {
+                    res.error = OutboundHttpError::Cancelled;
+                    if (req.useHttps) tls.Shutdown();
+                    closeSocket();
+                    return res;
+                }
+                const size_t chunk = std::min(req.inlineBody.size() - off, kStreamChunkBytes);
+                if (!stream.writeAll(reinterpret_cast<const uint8_t*>(req.inlineBody.data() + off),
+                                     chunk, effIoTimeoutMs)) {
+                    res.error = isCancelled() ? OutboundHttpError::Cancelled : OutboundHttpError::WriteFailed;
+                    res.wsaError = req.useHttps ? tls.LastWsaError() : rawLastWsaErr;
+                    if (req.useHttps) tls.Shutdown();
+                    closeSocket();
+                    return res;
+                }
+                off += chunk;
+            }
+        }
+    }
+
+    OutboundHttpError readErr = OutboundHttpError::None;
+    if (!ReadHttpResponse(stream, effIoTimeoutMs, req.maxResponseBytes, req.cancelFlag, &res.response, &readErr)) {
+        res.error = isCancelled() ? OutboundHttpError::Cancelled : readErr;
+        res.wsaError = req.useHttps ? tls.LastWsaError() : rawLastWsaErr;
+        res.secStatus = req.useHttps ? tls.LastSecurityStatus() : SEC_E_OK;
+    }
+
+    if (req.useHttps) tls.Shutdown();
+    closeSocket();
+    return res;
 }
 
 enum class RegisterResult {
@@ -4850,8 +5957,7 @@ enum class RegisterResult {
     Failed,
 };
 
-inline RegisterResult PostRegisterRequest(HINTERNET hSession,
-                                          const std::string& ip,
+inline RegisterResult PostRegisterRequest(const std::string& ip,
                                           uint16_t port,
                                           bool useHttps,
                                           const std::string& expectedFingerprint,
@@ -4860,103 +5966,63 @@ inline RegisterResult PostRegisterRequest(HINTERNET hSession,
                                           DWORD ioTimeoutMs,
                                           PeerInfo* outPeer,
                                           const std::atomic<bool>* cancelFlag = nullptr) {
-    if (!hSession || ip.empty() || port == 0) return RegisterResult::Failed;
-    if (useHttps && !expectedFingerprint.empty() && !IsHexOfLength(expectedFingerprint, 64)) {
+    if (ip.empty() || port == 0) return RegisterResult::Failed;
+    const bool hasPin = useHttps && !expectedFingerprint.empty();
+    if (hasPin && !IsHexOfLength(expectedFingerprint, 64)) {
         return RegisterResult::CertMismatch;
     }
     if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
         return RegisterResult::Failed;
     }
 
-    const std::wstring wideHost = SharedJson::FromUtf8(ip);
-    HINTERNET hConnect = WinHttpConnect(hSession, wideHost.c_str(), port, 0);
-    if (!hConnect) return RegisterResult::Failed;
+    OutboundHttpRequest req;
+    req.ip = ip;
+    req.port = port;
+    req.useHttps = useHttps;
+    req.expectedFingerprint = hasPin ? expectedFingerprint : std::string();
+    req.method = "POST";
+    req.path = "/api/localsend/v2/register";
+    req.headers.emplace_back("Content-Type", "application/json");
+    req.hasBody = true;
+    req.inlineBody = bodyJson;
+    req.contentLength = bodyJson.size();
+    req.connectTimeoutMs = static_cast<int>(connectTimeoutMs);
+    req.ioTimeoutMs = static_cast<int>(ioTimeoutMs);
+    req.maxResponseBytes = 65536;
+    req.cancelFlag = cancelFlag;
 
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", L"/api/localsend/v2/register",
-                                            nullptr, WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                            useHttps ? WINHTTP_FLAG_SECURE : 0);
-    if (!hRequest) {
-        WinHttpCloseHandle(hConnect);
+    const OutboundHttpResult httpRes = ExecuteOutboundHttp(req);
+    if (httpRes.error != OutboundHttpError::None) {
+        if (httpRes.error == OutboundHttpError::CertPinMismatch) return RegisterResult::CertMismatch;
+        if (httpRes.error == OutboundHttpError::ConnectRefused ||
+            httpRes.error == OutboundHttpError::ConnectTimeout ||
+            httpRes.error == OutboundHttpError::ConnectFailed) {
+            return RegisterResult::ConnectFailed;
+        }
         return RegisterResult::Failed;
     }
+    if (httpRes.response.statusCode != 200) return RegisterResult::Failed;
 
-    WinHttpSetTimeouts(hRequest,
-                       static_cast<int>(connectTimeoutMs),
-                       static_cast<int>(connectTimeoutMs),
-                       static_cast<int>(ioTimeoutMs),
-                       static_cast<int>(ioTimeoutMs));
-
-    WinHttpPinContext pinCtx;
-    pinCtx.expectedFingerprint = expectedFingerprint;
-    const bool hasPin = useHttps && !expectedFingerprint.empty();
-    ConfigureWinHttpRequestSecurity(hRequest, useHttps, hasPin ? &pinCtx : nullptr);
-
-    RegisterResult res = RegisterResult::Failed;
-    do {
-        const wchar_t* headers = L"Content-Type: application/json\r\n";
-        const DWORD totalLen = static_cast<DWORD>(bodyJson.size());
-        if (!WinHttpSendRequest(hRequest, headers, DWORD(-1),
-                                hasPin ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(bodyJson.data()),
-                                hasPin ? 0 : totalLen,
-                                totalLen,
-                                hasPin ? reinterpret_cast<DWORD_PTR>(&pinCtx) : 0)) {
-            const DWORD err = GetLastError();
-            if (err == ERROR_WINHTTP_CANNOT_CONNECT || err == ERROR_WINHTTP_TIMEOUT) {
-                res = RegisterResult::ConnectFailed;
-            }
-            break;
-        }
-        if (hasPin) {
-            if (!CheckWinHttpPinResult(hRequest, pinCtx)) {
-                res = RegisterResult::CertMismatch;
-                break;
-            }
-            if (!WinHttpWriteAllExact(hRequest,
-                                      reinterpret_cast<const uint8_t*>(bodyJson.data()),
-                                      bodyJson.size(), cancelFlag)) {
-                break;
-            }
-        }
-        if (!WinHttpReceiveResponse(hRequest, nullptr)) {
-            break;
-        }
-        const DWORD status = WinHttpReadStatusCode(hRequest);
-        if (status != 200) break;
-
-        std::string respBody;
-        if (!WinHttpReadBodyLimited(hRequest, 65536, &respBody, cancelFlag)) {
-            break;
-        }
-        PeerInfo parsed;
-        if (!ParseAnnouncementJson(respBody, &parsed, nullptr)) {
-            break;
-        }
-        if (useHttps && hasPin) {
-            // Confirm the response claims the pinned fingerprint so peer A cannot poison peer B.
-            if (ToLowerAscii(parsed.fingerprint) != ToLowerAscii(expectedFingerprint)) {
-                res = RegisterResult::CertMismatch;
-                break;
-            }
-        } else if (useHttps) {
-            // Blind discovery scan: only accept peer if TLS cert matches self-reported fingerprint.
-            if (!VerifyWinHttpServerCertFingerprint(hRequest, parsed.fingerprint)) {
-                res = RegisterResult::CertMismatch;
-                break;
-            }
-        }
-        parsed.ip = ip;
-        if (parsed.protocol.empty()) parsed.protocol = useHttps ? "https" : "http";
-        if (outPeer) *outPeer = std::move(parsed);
-        res = RegisterResult::Ok;
-    } while (false);
-
-    if (hasPin) {
-        WinHttpSetStatusCallback(hRequest, nullptr, 0, 0);
+    PeerInfo parsed;
+    if (!ParseAnnouncementJson(httpRes.response.body, &parsed, nullptr)) {
+        return RegisterResult::Failed;
     }
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    return res;
+    if (useHttps && hasPin) {
+        // Confirm the response claims the pinned fingerprint so peer A cannot poison peer B.
+        if (!ConstantTimeEqual(ToLowerAscii(parsed.fingerprint), ToLowerAscii(expectedFingerprint))) {
+            return RegisterResult::CertMismatch;
+        }
+    } else if (useHttps) {
+        // Blind discovery scan: only accept peer if TLS cert matches self-reported fingerprint.
+        if (!IsHexOfLength(parsed.fingerprint, 64) ||
+            !ConstantTimeEqual(ToLowerAscii(parsed.fingerprint), ToLowerAscii(httpRes.peerFingerprintHex))) {
+            return RegisterResult::CertMismatch;
+        }
+    }
+    parsed.ip = ip;
+    if (parsed.protocol.empty()) parsed.protocol = useHttps ? "https" : "http";
+    if (outPeer) *outPeer = std::move(parsed);
+    return RegisterResult::Ok;
 }
 
 }  // namespace detail
@@ -5341,10 +6407,6 @@ class DiscoveryService {
     }
 
     void ReplyLoop() {
-        HINTERNET hSession = WinHttpOpen(L"DynamicIsland-LocalSend/2.1",
-                                         WINHTTP_ACCESS_TYPE_NO_PROXY,
-                                         WINHTTP_NO_PROXY_NAME,
-                                         WINHTTP_NO_PROXY_BYPASS, 0);
         for (;;) {
             PendingReply item;
             {
@@ -5362,12 +6424,12 @@ class DiscoveryService {
             const PeerInfo self = SnapshotSelfInfo();
             const bool useHttps = (detail::ToLowerAscii(item.peer.protocol) != "http");
             bool registered = false;
-            if (hSession && !self.fingerprint.empty() && item.peer.port != 0 &&
+            if (!self.fingerprint.empty() && item.peer.port != 0 &&
                 (!useHttps || detail::IsHexOfLength(item.peer.fingerprint, 64))) {
                 const std::string body = BuildAnnouncementJson(self, false);
                 PeerInfo updatedPeer;
                 const auto regRes = detail::PostRegisterRequest(
-                    hSession, item.peer.ip, item.peer.port, useHttps,
+                    item.peer.ip, item.peer.port, useHttps,
                     useHttps ? item.peer.fingerprint : std::string(),
                     body, 1500, 2000, &updatedPeer, &stopping_);
                 if (regRes == detail::RegisterResult::Ok) {
@@ -5378,9 +6440,6 @@ class DiscoveryService {
             if (!registered && !stopping_.load(std::memory_order_acquire)) {
                 SendUnicastUdpReply(item.fromAddr, item.peer.port);
             }
-        }
-        if (hSession) {
-            WinHttpCloseHandle(hSession);
         }
     }
 
@@ -5426,12 +6485,6 @@ class DiscoveryService {
         const std::string regBody = BuildAnnouncementJson(self, cfg.receiveEnabled);
         const uint16_t scanPort = cfg.preferredPort ? cfg.preferredPort : kDefaultPort;
 
-        HINTERNET hSession = WinHttpOpen(L"DynamicIsland-LocalSend/2.1",
-                                         WINHTTP_ACCESS_TYPE_NO_PROXY,
-                                         WINHTTP_NO_PROXY_NAME,
-                                         WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!hSession) return;
-
         std::atomic<size_t> nextIdx{0};
         const size_t workerCount = std::min(kMaxScanWorkers, targets.size());
         std::vector<std::thread> workers;
@@ -5446,12 +6499,12 @@ class DiscoveryService {
 
                     PeerInfo found;
                     auto res = detail::PostRegisterRequest(
-                        hSession, ip, scanPort, true, std::string(), regBody,
+                        ip, scanPort, true, std::string(), regBody,
                         kScanConnectTimeoutMs, kScanIoTimeoutMs, &found, &stopping_);
                     if (res == detail::RegisterResult::Failed &&
                         !stopping_.load(std::memory_order_acquire)) {
                         res = detail::PostRegisterRequest(
-                            hSession, ip, scanPort, false, std::string(), regBody,
+                            ip, scanPort, false, std::string(), regBody,
                             kScanConnectTimeoutMs, kScanIoTimeoutMs, &found, &stopping_);
                     }
                     if (res == detail::RegisterResult::Ok) {
@@ -5463,7 +6516,6 @@ class DiscoveryService {
         for (auto& t : workers) {
             if (t.joinable()) t.join();
         }
-        WinHttpCloseHandle(hSession);
     }
 
     mutable std::mutex mu_;
@@ -5529,14 +6581,9 @@ class SendClient {
 
     void Cancel() {
         cancelled_.store(true, std::memory_order_release);
-        HINTERNET toClose = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(handleMu_);
-            toClose = activeRequest_;
-            activeRequest_ = nullptr;
-        }
-        if (toClose) {
-            WinHttpCloseHandle(toClose);
+        std::lock_guard<std::mutex> lock(handleMu_);
+        if (activeSock_ != INVALID_SOCKET) {
+            shutdown(activeSock_, SD_BOTH);
         }
     }
 
@@ -5545,101 +6592,41 @@ class SendClient {
     }
 
    private:
-    class ActiveRequestScope {
-       public:
-        explicit ActiveRequestScope(SendClient* owner) : owner_(owner) {}
-        ~ActiveRequestScope() { Close(); }
-        ActiveRequestScope(const ActiveRequestScope&) = delete;
-        ActiveRequestScope& operator=(const ActiveRequestScope&) = delete;
-
-        bool Attach(HINTERNET h, bool hasCallback) {
-            std::lock_guard<std::mutex> lock(owner_->handleMu_);
-            if (owner_->cancelled_.load(std::memory_order_acquire)) {
-                if (hasCallback) WinHttpSetStatusCallback(h, nullptr, 0, 0);
-                WinHttpCloseHandle(h);
-                return false;
-            }
-            handle_ = h;
-            hasCallback_ = hasCallback;
-            owner_->activeRequest_ = h;
-            return true;
-        }
-
-        HINTERNET Get() const { return handle_; }
-
-        void Close() {
-            if (!handle_) return;
-            HINTERNET toClose = nullptr;
-            {
-                std::lock_guard<std::mutex> lock(owner_->handleMu_);
-                if (owner_->activeRequest_ == handle_) {
-                    owner_->activeRequest_ = nullptr;
-                    toClose = handle_;
-                }
-                handle_ = nullptr;
-            }
-            if (toClose) {
-                if (hasCallback_) WinHttpSetStatusCallback(toClose, nullptr, 0, 0);
-                WinHttpCloseHandle(toClose);
-            }
-            hasCallback_ = false;
-        }
-
-       private:
-        SendClient* owner_;
-        HINTERNET handle_ = nullptr;
-        bool hasCallback_ = false;
-    };
-
-    static bool WriteChunkedPiece(HINTERNET hRequest,
-                                  const uint8_t* data,
-                                  size_t len,
-                                  const std::atomic<bool>* cancelFlag) {
-        if (len == 0) return true;
-        char hdr[32] = {};
-        const int hdrLen = snprintf(hdr, sizeof(hdr), "%zx\r\n", len);
-        if (hdrLen <= 0) return false;
-        if (!detail::WinHttpWriteAllExact(hRequest, reinterpret_cast<const uint8_t*>(hdr),
-                                          static_cast<size_t>(hdrLen), cancelFlag)) {
-            return false;
-        }
-        if (!detail::WinHttpWriteAllExact(hRequest, data, len, cancelFlag)) {
-            return false;
-        }
-        static constexpr const uint8_t kCrlf[] = {'\r', '\n'};
-        return detail::WinHttpWriteAllExact(hRequest, kCrlf, 2, cancelFlag);
+    bool RegisterActiveSocket(SOCKET sock) {
+        std::lock_guard<std::mutex> lock(handleMu_);
+        if (cancelled_.load(std::memory_order_acquire)) return false;
+        activeSock_ = sock;
+        return true;
     }
 
-    static void SendBestEffortCancel(HINTERNET hConnect,
+    void ClearActiveSocket(SOCKET sock) {
+        std::lock_guard<std::mutex> lock(handleMu_);
+        if (activeSock_ == sock) {
+            activeSock_ = INVALID_SOCKET;
+        }
+    }
+
+    static void SendBestEffortCancel(const std::string& ip,
+                                     uint16_t port,
                                      bool useHttps,
                                      const std::string& expectedFp,
                                      const std::string& sessionId) {
-        if (!hConnect || sessionId.empty()) return;
+        if (ip.empty() || port == 0 || sessionId.empty()) return;
         if (useHttps && !detail::IsHexOfLength(expectedFp, 64)) return;
 
-        const std::wstring path =
-            L"/api/localsend/v2/cancel?sessionId=" +
-            SharedJson::FromUtf8(detail::UrlEncode(sessionId));
-        HINTERNET hReq = WinHttpOpenRequest(hConnect, L"POST", path.c_str(),
-                                            nullptr, WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                            useHttps ? WINHTTP_FLAG_SECURE : 0);
-        if (!hReq) return;
-        WinHttpSetTimeouts(hReq, 1500, 1500, 1500, 1500);
-        detail::WinHttpPinContext pinCtx;
-        pinCtx.expectedFingerprint = expectedFp;
-        detail::ConfigureWinHttpRequestSecurity(hReq, useHttps, useHttps ? &pinCtx : nullptr);
-        if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                               WINHTTP_NO_REQUEST_DATA, 0, 0,
-                               useHttps ? reinterpret_cast<DWORD_PTR>(&pinCtx) : 0)) {
-            if (!useHttps || detail::CheckWinHttpPinResult(hReq, pinCtx)) {
-                WinHttpReceiveResponse(hReq, nullptr);
-            }
-        }
-        if (useHttps) {
-            WinHttpSetStatusCallback(hReq, nullptr, 0, 0);
-        }
-        WinHttpCloseHandle(hReq);
+        detail::OutboundHttpRequest req;
+        req.ip = ip;
+        req.port = port;
+        req.useHttps = useHttps;
+        req.expectedFingerprint = useHttps ? expectedFp : std::string();
+        req.method = "POST";
+        req.path = "/api/localsend/v2/cancel?sessionId=" + detail::UrlEncode(sessionId);
+        req.hasBody = false;
+        req.contentLength = 0;
+        req.connectTimeoutMs = 1500;
+        req.ioTimeoutMs = 1500;
+        req.maxResponseBytes = 4096;
+        (void)detail::ExecuteOutboundHttp(req);
     }
 
     void RunSendWorker(const PeerInfo& self,
@@ -5700,23 +6687,6 @@ class SendClient {
             return;
         }
 
-        HINTERNET hSession = WinHttpOpen(L"DynamicIsland-LocalSend/2.1",
-                                         WINHTTP_ACCESS_TYPE_NO_PROXY,
-                                         WINHTTP_NO_PROXY_NAME,
-                                         WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!hSession) {
-            if (cb.onFailure) cb.onFailure(L"Failed to initialize network client.");
-            return;
-        }
-
-        const std::wstring wideHost = SharedJson::FromUtf8(target.ip);
-        HINTERNET hConnect = WinHttpConnect(hSession, wideHost.c_str(), target.port, 0);
-        if (!hConnect) {
-            WinHttpCloseHandle(hSession);
-            if (cb.onFailure) cb.onFailure(L"Failed to connect to recipient.");
-            return;
-        }
-
         std::string sessionId;
         bool succeeded = false;
         bool pinRequired = false;
@@ -5724,123 +6694,46 @@ class SendClient {
         std::wstring failReason;
 
         do {
-            // 0. When sending over HTTPS with a PIN, verify the server certificate on a pin-free
-            //    pre-flight request (POST /api/localsend/v2/info, dwOptionalLength = 0, total = 1,
-            //    no body written) so ?pin=... never leaves on a mismatched cert and WinHttpSendRequest
-            //    returns immediately after the TLS handshake without waiting for a response.
-            if (useHttps && !pin.empty()) {
-                ActiveRequestScope preScope(this);
-                HINTERNET hPreReq = WinHttpOpenRequest(hConnect, L"POST", L"/api/localsend/v2/info",
-                                                       nullptr, WINHTTP_NO_REFERER,
-                                                       WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                                       WINHTTP_FLAG_SECURE);
-                if (!hPreReq) {
-                    failReason = L"Failed to create TLS verification request.";
-                    break;
-                }
-                WinHttpSetTimeouts(hPreReq, 5000, 5000, 5000, 5000);
-                detail::WinHttpPinContext prePinCtx;
-                prePinCtx.expectedFingerprint = expectedFp;
-                detail::ConfigureWinHttpRequestSecurity(hPreReq, true, &prePinCtx);
-                if (!preScope.Attach(hPreReq, true)) {
-                    failReason = L"Transfer cancelled.";
-                    break;
-                }
-                if (!WinHttpSendRequest(preScope.Get(),
-                                        L"Connection: close\r\n", DWORD(-1),
-                                        WINHTTP_NO_REQUEST_DATA, 0, 1,
-                                        reinterpret_cast<DWORD_PTR>(&prePinCtx))) {
-                    failReason = cancelled_.load(std::memory_order_acquire)
-                                     ? L"Transfer cancelled."
-                                     : L"Failed to reach recipient.";
-                    break;
-                }
-                if (cancelled_.load(std::memory_order_acquire)) {
-                    failReason = L"Transfer cancelled.";
-                    break;
-                }
-                if (!detail::CheckWinHttpPinResult(preScope.Get(), prePinCtx) ||
-                    !VerifyWinHttpServerCertFingerprint(preScope.Get(), expectedFp)) {
-                    if (cancelled_.load(std::memory_order_acquire)) {
-                        failReason = L"Transfer cancelled.";
-                        break;
-                    }
-                    certFailed = true;
-                    failReason = L"Certificate verification failed: recipient fingerprint mismatch.";
-                    break;
-                }
-            }
-
             // 1. POST /api/localsend/v2/prepare-upload
+            //    SchannelClientSession verifies the server certificate fingerprint BEFORE
+            //    transmitting a single HTTP byte, so ?pin=... and JSON never leave on mismatch.
             std::string prepPathUtf8 = "/api/localsend/v2/prepare-upload";
             if (!pin.empty()) {
                 prepPathUtf8 += "?pin=" + detail::UrlEncode(pin);
             }
-            const std::wstring prepPath = SharedJson::FromUtf8(prepPathUtf8);
             const std::string prepJson = BuildPrepareUploadJson(self, files);
 
             PrepareUploadResponse prepResp;
             {
-                ActiveRequestScope reqScope(this);
-                HINTERNET hReq = WinHttpOpenRequest(hConnect, L"POST", prepPath.c_str(),
-                                                    nullptr, WINHTTP_NO_REFERER,
-                                                    WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                                    useHttps ? WINHTTP_FLAG_SECURE : 0);
-                if (!hReq) {
-                    failReason = L"Failed to create prepare-upload request.";
-                    break;
-                }
+                detail::OutboundHttpRequest req;
+                req.ip = target.ip;
+                req.port = target.port;
+                req.useHttps = useHttps;
+                req.expectedFingerprint = useHttps ? expectedFp : std::string();
+                req.method = "POST";
+                req.path = prepPathUtf8;
+                req.headers.emplace_back("Content-Type", "application/json");
+                req.hasBody = true;
+                req.inlineBody = prepJson;
+                req.contentLength = prepJson.size();
+                req.connectTimeoutMs = 5000;
                 // Wait longer than the receiver's 60s prompt timeout.
-                WinHttpSetTimeouts(hReq, 5000, 5000, 15000, 70000);
-                detail::WinHttpPinContext pinCtx;
-                pinCtx.expectedFingerprint = expectedFp;
-                detail::ConfigureWinHttpRequestSecurity(hReq, useHttps, useHttps ? &pinCtx : nullptr);
-                if (!reqScope.Attach(hReq, useHttps)) {
-                    failReason = L"Transfer cancelled.";
+                req.ioTimeoutMs = 70000;
+                req.maxResponseBytes = kMaxPrepareJsonBytes;
+                req.cancelFlag = &cancelled_;
+                req.onSocketOpen = [this](SOCKET s) { return RegisterActiveSocket(s); };
+                req.onSocketClose = [this](SOCKET s) { ClearActiveSocket(s); };
+
+                const OutboundHttpResult httpRes = detail::ExecuteOutboundHttp(req);
+                if (httpRes.error != OutboundHttpError::None) {
+                    if (httpRes.error == OutboundHttpError::CertPinMismatch) {
+                        certFailed = true;
+                    }
+                    failReason = FormatOutboundHttpError(httpRes);
                     break;
                 }
 
-                // Send headers with dwOptionalLength = 0 so no JSON body bytes leave before pinning succeeds.
-                if (!WinHttpSendRequest(reqScope.Get(),
-                                        L"Content-Type: application/json\r\n",
-                                        DWORD(-1),
-                                        WINHTTP_NO_REQUEST_DATA,
-                                        0,
-                                        static_cast<DWORD>(prepJson.size()),
-                                        useHttps ? reinterpret_cast<DWORD_PTR>(&pinCtx) : 0)) {
-                    failReason = cancelled_.load(std::memory_order_acquire)
-                                     ? L"Transfer cancelled."
-                                     : L"Failed to reach recipient.";
-                    break;
-                }
-                if (cancelled_.load(std::memory_order_acquire)) {
-                    failReason = L"Transfer cancelled.";
-                    break;
-                }
-                if (useHttps && !detail::CheckWinHttpPinResult(reqScope.Get(), pinCtx)) {
-                    if (cancelled_.load(std::memory_order_acquire)) {
-                        failReason = L"Transfer cancelled.";
-                        break;
-                    }
-                    certFailed = true;
-                    failReason = L"Certificate verification failed: recipient fingerprint mismatch.";
-                    break;
-                }
-                if (!detail::WinHttpWriteAllExact(reqScope.Get(),
-                                                  reinterpret_cast<const uint8_t*>(prepJson.data()),
-                                                  prepJson.size(), &cancelled_)) {
-                    failReason = cancelled_.load(std::memory_order_acquire)
-                                     ? L"Transfer cancelled."
-                                     : L"Failed to send transfer metadata.";
-                    break;
-                }
-                if (!WinHttpReceiveResponse(reqScope.Get(), nullptr)) {
-                    failReason = cancelled_.load(std::memory_order_acquire)
-                                     ? L"Transfer cancelled."
-                                     : L"Recipient did not respond.";
-                    break;
-                }
-                const DWORD status = detail::WinHttpReadStatusCode(reqScope.Get());
+                const int status = httpRes.response.statusCode;
                 if (status == 204) {
                     succeeded = true;
                     break;
@@ -5862,14 +6755,8 @@ class SendClient {
                                  std::to_wstring(status) + L").";
                     break;
                 }
-
-                std::string respBody;
-                if (!detail::WinHttpReadBodyLimited(reqScope.Get(), kMaxPrepareJsonBytes,
-                                                    &respBody, &cancelled_) ||
-                    !ParsePrepareUploadResponse(respBody, &prepResp)) {
-                    failReason = cancelled_.load(std::memory_order_acquire)
-                                     ? L"Transfer cancelled."
-                                     : L"Invalid response from recipient.";
+                if (!ParsePrepareUploadResponse(httpRes.response.body, &prepResp)) {
+                    failReason = L"Invalid response from recipient.";
                     break;
                 }
                 sessionId = prepResp.sessionId;
@@ -5882,7 +6769,7 @@ class SendClient {
                 tokenById.emplace(kv.first, kv.second);
             }
 
-            // 2. Stream each file in fixed 64 KB chunks
+            // 2. Stream each file in fixed 64 KB chunks using 64-bit Content-Length.
             std::vector<uint8_t> readBuf(kStreamChunkBytes);
             const int fileCount = static_cast<int>(files.size());
             bool allUploaded = true;
@@ -5924,64 +6811,11 @@ class SendClient {
                     break;
                 }
                 const uint64_t fileSize = static_cast<uint64_t>(li.QuadPart);
-                const bool useChunked = (fileSize > 0xFFFFFFFFULL);
 
                 const std::string uploadPathUtf8 =
                     "/api/localsend/v2/upload?sessionId=" + detail::UrlEncode(sessionId) +
                     "&fileId=" + detail::UrlEncode(f.id) +
                     "&token=" + detail::UrlEncode(tokIt->second);
-                const std::wstring uploadPath = SharedJson::FromUtf8(uploadPathUtf8);
-                const std::wstring headers =
-                    useChunked ? L"Content-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n"
-                               : L"Content-Type: application/octet-stream\r\n";
-
-                ActiveRequestScope reqScope(this);
-                HINTERNET hReq = WinHttpOpenRequest(hConnect, L"POST", uploadPath.c_str(),
-                                                    nullptr, WINHTTP_NO_REFERER,
-                                                    WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                                    useHttps ? WINHTTP_FLAG_SECURE : 0);
-                if (!hReq) {
-                    failReason = L"Failed to create upload request.";
-                    allUploaded = false;
-                    break;
-                }
-                WinHttpSetTimeouts(hReq, 5000, 5000, 30000, 30000);
-                detail::WinHttpPinContext pinCtx;
-                pinCtx.expectedFingerprint = expectedFp;
-                detail::ConfigureWinHttpRequestSecurity(hReq, useHttps, useHttps ? &pinCtx : nullptr);
-                if (!reqScope.Attach(hReq, useHttps)) {
-                    failReason = L"Transfer cancelled.";
-                    allUploaded = false;
-                    break;
-                }
-
-                if (!WinHttpSendRequest(reqScope.Get(), headers.c_str(), DWORD(-1),
-                                        WINHTTP_NO_REQUEST_DATA, 0,
-                                        useChunked ? 0 : static_cast<DWORD>(fileSize),
-                                        useHttps ? reinterpret_cast<DWORD_PTR>(&pinCtx) : 0)) {
-                    failReason = cancelled_.load(std::memory_order_acquire)
-                                     ? L"Transfer cancelled."
-                                     : L"Failed to start file upload.";
-                    allUploaded = false;
-                    break;
-                }
-                if (cancelled_.load(std::memory_order_acquire)) {
-                    failReason = L"Transfer cancelled.";
-                    allUploaded = false;
-                    break;
-                }
-                if (useHttps && !detail::CheckWinHttpPinResult(reqScope.Get(), pinCtx)) {
-                    if (cancelled_.load(std::memory_order_acquire)) {
-                        failReason = L"Transfer cancelled.";
-                        allUploaded = false;
-                        break;
-                    }
-                    certFailed = true;
-                    failReason = L"Certificate verification failed: recipient fingerprint mismatch.";
-                    allUploaded = false;
-                    break;
-                }
-
                 const std::wstring fileNameWide = SharedJson::FromUtf8(f.fileName);
                 const auto startTime = std::chrono::steady_clock::now();
                 auto lastProgress = startTime;
@@ -6004,56 +6838,64 @@ class SendClient {
                                   sentBytes, fileSize, speedBps);
                 };
 
-                bool streamOk = true;
-                while (sentBytes < fileSize) {
-                    if (cancelled_.load(std::memory_order_acquire)) {
-                        failReason = L"Transfer cancelled.";
-                        streamOk = false;
-                        break;
+                bool localReadError = false;
+                detail::OutboundHttpRequest req;
+                req.ip = target.ip;
+                req.port = target.port;
+                req.useHttps = useHttps;
+                req.expectedFingerprint = useHttps ? expectedFp : std::string();
+                req.method = "POST";
+                req.path = uploadPathUtf8;
+                req.headers.emplace_back("Content-Type", "application/octet-stream");
+                req.hasBody = true;
+                req.contentLength = fileSize;
+                req.connectTimeoutMs = 5000;
+                req.ioTimeoutMs = 30000;
+                req.maxResponseBytes = 65536;
+                req.cancelFlag = &cancelled_;
+                req.onSocketOpen = [this](SOCKET s) { return RegisterActiveSocket(s); };
+                req.onSocketClose = [this](SOCKET s) { ClearActiveSocket(s); };
+                req.writeBody = [&](const std::function<bool(const uint8_t*, size_t)>& writeChunk,
+                                    OutboundHttpError* outErr) -> bool {
+                    while (sentBytes < fileSize) {
+                        if (cancelled_.load(std::memory_order_acquire)) {
+                            if (outErr) *outErr = OutboundHttpError::Cancelled;
+                            return false;
+                        }
+                        const DWORD want = static_cast<DWORD>(
+                            std::min<uint64_t>(readBuf.size(), fileSize - sentBytes));
+                        DWORD got = 0;
+                        if (!ReadFile(hFile, readBuf.data(), want, &got, nullptr) || got == 0) {
+                            localReadError = true;
+                            if (outErr) *outErr = OutboundHttpError::WriteFailed;
+                            return false;
+                        }
+                        if (!writeChunk(readBuf.data(), got)) {
+                            if (outErr) {
+                                *outErr = cancelled_.load(std::memory_order_acquire)
+                                              ? OutboundHttpError::Cancelled
+                                              : OutboundHttpError::WriteFailed;
+                            }
+                            return false;
+                        }
+                        sentBytes += got;
+                        emitProgress(false);
                     }
-                    const DWORD want = static_cast<DWORD>(
-                        std::min<uint64_t>(readBuf.size(), fileSize - sentBytes));
-                    DWORD got = 0;
-                    if (!ReadFile(hFile, readBuf.data(), want, &got, nullptr) || got == 0) {
-                        failReason = L"Failed to read file data.";
-                        streamOk = false;
-                        break;
+                    return true;
+                };
+
+                const OutboundHttpResult httpRes = detail::ExecuteOutboundHttp(req);
+                if (httpRes.error != OutboundHttpError::None) {
+                    if (httpRes.error == OutboundHttpError::CertPinMismatch) {
+                        certFailed = true;
                     }
-                    const bool wrote = useChunked
-                                           ? WriteChunkedPiece(reqScope.Get(), readBuf.data(), got, &cancelled_)
-                                           : detail::WinHttpWriteAllExact(reqScope.Get(), readBuf.data(), got, &cancelled_);
-                    if (!wrote) {
-                        failReason = cancelled_.load(std::memory_order_acquire)
-                                         ? L"Transfer cancelled."
-                                         : L"Failed to upload file data.";
-                        streamOk = false;
-                        break;
-                    }
-                    sentBytes += got;
-                    emitProgress(false);
-                }
-                if (streamOk && useChunked) {
-                    static constexpr const uint8_t kEndChunk[] = {'0', '\r', '\n', '\r', '\n'};
-                    if (!detail::WinHttpWriteAllExact(reqScope.Get(), kEndChunk, 5, &cancelled_)) {
-                        failReason = cancelled_.load(std::memory_order_acquire)
-                                         ? L"Transfer cancelled."
-                                         : L"Failed to finalize chunked upload.";
-                        streamOk = false;
-                    }
-                }
-                if (!streamOk) {
+                    failReason = localReadError ? L"Failed to read file data."
+                                                : FormatOutboundHttpError(httpRes);
                     allUploaded = false;
                     break;
                 }
 
-                if (!WinHttpReceiveResponse(reqScope.Get(), nullptr)) {
-                    failReason = cancelled_.load(std::memory_order_acquire)
-                                     ? L"Transfer cancelled."
-                                     : L"Recipient disconnected during upload.";
-                    allUploaded = false;
-                    break;
-                }
-                const DWORD status = detail::WinHttpReadStatusCode(reqScope.Get());
+                const int status = httpRes.response.statusCode;
                 if (status != 200) {
                     if (status == 422) {
                         failReason = L"File checksum mismatch.";
@@ -6075,11 +6917,8 @@ class SendClient {
         } while (false);
 
         if (!succeeded && !pinRequired && !certFailed && !sessionId.empty()) {
-            SendBestEffortCancel(hConnect, useHttps, expectedFp, sessionId);
+            SendBestEffortCancel(target.ip, target.port, useHttps, expectedFp, sessionId);
         }
-
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
 
         if (succeeded) {
             if (cb.onSuccess) {
@@ -6099,7 +6938,7 @@ class SendClient {
     }
 
     std::mutex handleMu_;
-    HINTERNET activeRequest_ = nullptr;
+    SOCKET activeSock_ = INVALID_SOCKET;
     std::atomic<bool> cancelled_{false};
     std::atomic<bool> sending_{false};
     std::thread worker_;
@@ -29268,7 +30107,8 @@ void StartLocalSendToPeer(const LocalSendCore::PeerInfo& target, const std::stri
         LocalTransfer::SetPill(DropMode::Info, L"Sent",
                                doneSummary.empty() ? L"Transfer complete" : doneSummary, 4.0);
     };
-    cb.onFailure = [sendGen](const std::wstring& reason) {
+    cb.onFailure = [sendGen, targetIp = target.ip, targetPort = target.port,
+                    targetProto = target.protocol](const std::wstring& reason) {
         {
             std::lock_guard lock(g_stateMutex);
             if (g_localSend.activeSendGen != sendGen) return;
@@ -29280,8 +30120,14 @@ void StartLocalSendToPeer(const LocalSendCore::PeerInfo& target, const std::stri
         if (reason == L"Transfer cancelled.") {
             LocalTransfer::SetPill(DropMode::Info, L"Cancelled", L"Transfer cancelled", 4.0);
         } else {
-            LocalTransfer::SetPill(DropMode::Error, L"Send failed",
-                                   reason.empty() ? L"Transfer failed" : reason, 4.0);
+            const std::wstring safeProto = SharedJson::FromUtf8(targetProto.empty() ? "https" : targetProto);
+            const std::wstring safeReason = reason.empty() ? L"Transfer failed." : reason;
+            Wh_Log(L"LocalSend send failed to %s:%u (%s): %s",
+                   SharedJson::FromUtf8(targetIp).c_str(),
+                   static_cast<unsigned>(targetPort),
+                   safeProto.c_str(),
+                   safeReason.c_str());
+            LocalTransfer::SetPill(DropMode::Error, L"Send failed", safeReason, 4.0);
         }
     };
 

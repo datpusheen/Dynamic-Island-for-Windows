@@ -2573,10 +2573,6 @@ bool TestPostRegisterPinnedResponseFingerprint() {
         CHECK(server.Start(cfg, {}));
         const uint16_t port = server.BoundPort();
 
-        HINTERNET hSession = WinHttpOpen(L"LocalSendTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        CHECK(hSession != nullptr);
-
         const std::string reqBody = LocalSendCore::BuildAnnouncementJson(
             MakeTestPeer("Caller", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 53317),
             true);
@@ -2585,7 +2581,7 @@ bool TestPostRegisterPinnedResponseFingerprint() {
         LocalSendCore::PeerInfo outPeer;
         outPeer.alias = "untouched";
         const auto badRes = LocalSendCore::detail::PostRegisterRequest(
-            hSession, "127.0.0.1", port, true, cert.Fingerprint(), reqBody, 3000, 3000, &outPeer);
+            "127.0.0.1", port, true, cert.Fingerprint(), reqBody, 3000, 3000, &outPeer);
         CHECK(badRes == LocalSendCore::detail::RegisterResult::CertMismatch);
         CHECK(outPeer.alias == "untouched");
 
@@ -2596,12 +2592,11 @@ bool TestPostRegisterPinnedResponseFingerprint() {
             if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
         }
         const auto okRes = LocalSendCore::detail::PostRegisterRequest(
-            hSession, "127.0.0.1", port, true, upperPin, reqBody, 3000, 3000, &outPeer);
+            "127.0.0.1", port, true, upperPin, reqBody, 3000, 3000, &outPeer);
         CHECK(okRes == LocalSendCore::detail::RegisterResult::Ok);
         CHECK(outPeer.alias == "RegPeer");
         CHECK(outPeer.fingerprint == cert.Fingerprint());
 
-        WinHttpCloseHandle(hSession);
         server.Stop();
         cert.Shutdown();
         return true;
@@ -2908,6 +2903,448 @@ bool TestSchannelPerCallTimeoutOverride() {
     return ok;
 }
 
+bool TestSchannelClientLoopbackAndPinning() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    const uint16_t basePort = FindUnusedPortRange(46300, 12);
+    std::wstring certDir = MakeTempDir(L"sch_client_cert");
+    std::wstring srcDir = MakeTempDir(L"sch_client_src");
+    std::wstring saveDir = MakeTempDir(L"sch_client_save");
+    if (basePort == 0 || certDir.empty() || srcDir.empty() || saveDir.empty()) {
+        RemoveDirRecursive(certDir);
+        RemoveDirRecursive(srcDir);
+        RemoveDirRecursive(saveDir);
+        WSACleanup();
+        return false;
+    }
+
+    auto checkImpl = [&]() -> bool {
+        LocalSendCore::CertIdentity cert;
+        CHECK(cert.Initialize(certDir, true) && cert.CertContext() != nullptr);
+        const std::string expectedLower = LocalSendCore::detail::ToLowerAscii(cert.Fingerprint());
+
+        // 1. Live loopback SchannelClientSession handshake against HTTPS HttpServer
+        LocalSendCore::ServerConfig cfg;
+        cfg.preferredPort = basePort;
+        cfg.encryption = true;
+        cfg.quickSave = true;
+        cfg.saveFolder = saveDir;
+        cfg.cert = cert.CertContext();
+        cfg.getSelfInfo = [&]() {
+            LocalSendCore::PeerInfo p = MakeTestPeer("SchannelPeer", cert.Fingerprint(), basePort);
+            p.protocol = "https";
+            return p;
+        };
+        LocalSendCore::HttpServer server;
+        CHECK(server.Start(cfg, {}));
+        const uint16_t serverPort = server.BoundPort();
+
+        {
+            int wsaErr = 0;
+            SOCKET sock = LocalSendCore::detail::ConnectTcpWithTimeout(
+                "127.0.0.1", serverPort, 3000, nullptr, &wsaErr);
+            CHECK(sock != INVALID_SOCKET);
+
+            LocalSendCore::SchannelClientSession clientTls;
+            CHECK(clientTls.ConnectAndHandshake(sock, 5000));
+            CHECK(LocalSendCore::detail::ToLowerAscii(clientTls.PeerFingerprintHex()) == expectedLower);
+
+            const std::string regBody = LocalSendCore::BuildAnnouncementJson(
+                MakeTestPeer("RawClient", "1212121212121212121212121212121212121212121212121212121212121212", 53317),
+                false);
+            const std::string httpReq =
+                "POST /api/localsend/v2/register HTTP/1.1\r\n"
+                "Host: 127.0.0.1:" + std::to_string(serverPort) + "\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: " + std::to_string(regBody.size()) + "\r\n"
+                "Connection: close\r\n\r\n" + regBody;
+            CHECK(clientTls.WriteAll(reinterpret_cast<const uint8_t*>(httpReq.data()), httpReq.size(), 3000));
+
+            std::string rawResp;
+            uint8_t buf[512];
+            for (;;) {
+                const int n = clientTls.Read(buf, static_cast<int>(sizeof(buf)), 3000);
+                if (n <= 0) break;
+                rawResp.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+            }
+            clientTls.Shutdown();
+            closesocket(sock);
+            CHECK(rawResp.find("HTTP/1.1 200 OK") == 0);
+            CHECK(rawResp.find("SchannelPeer") != std::string::npos);
+        }
+
+        // 2. Sending a 128 KB payload over SendClient (SchannelClientSession) matches byte-for-byte
+        {
+            const std::wstring src128 = srcDir + L"\\payload128k.bin";
+            constexpr size_t kSize128 = 128 * 1024;
+            CHECK(WritePatternFile(src128, kSize128, 73));
+
+            LocalSendCore::FileEntry entry;
+            entry.id = "p128";
+            entry.fileName = "payload128k.bin";
+            entry.fileType = "application/octet-stream";
+            entry.size = kSize128;
+            entry.sourcePath = src128;
+
+            LocalSendCore::PeerInfo self = MakeTestPeer(
+                "Sender128", "3434343434343434343434343434343434343434343434343434343434343434", 53317);
+            self.protocol = "https";
+            LocalSendCore::PeerInfo target = MakeTestPeer("SchannelPeer", cert.Fingerprint(), serverPort);
+            target.ip = "127.0.0.1";
+            target.protocol = "https";
+
+            std::atomic<bool> done{false};
+            std::atomic<bool> ok{false};
+            LocalSendCore::SendClient sendClient;
+            LocalSendCore::SendCallbacks cb;
+            cb.onSuccess = [&](const std::wstring&) {
+                ok.store(true);
+                done.store(true);
+            };
+            cb.onFailure = [&](const std::wstring&) { done.store(true); };
+            cb.onPinRequired = [&]() { done.store(true); };
+
+            CHECK(sendClient.StartSend(self, target, {entry}, "", std::move(cb)));
+            CHECK(WaitUntil([&]() { return done.load() && !sendClient.IsSending(); }, 10000));
+            CHECK(ok.load());
+            CHECK(FilesEqualByteForByte(src128, saveDir + L"\\payload128k.bin"));
+        }
+
+        // 2b. Fragmented TLS handshake relay (splits server->client bytes into 17-byte chunks)
+        {
+            SOCKET proxyListen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            CHECK(proxyListen != INVALID_SOCKET);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            CHECK(bind(proxyListen, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            CHECK(listen(proxyListen, 1) == 0);
+            int addrLen = sizeof(addr);
+            CHECK(getsockname(proxyListen, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+            const uint16_t proxyPort = ntohs(addr.sin_port);
+
+            std::atomic<bool> proxyDone{false};
+            std::thread proxy([&]() {
+                SOCKET cs = accept(proxyListen, nullptr, nullptr);
+                if (cs == INVALID_SOCKET) return;
+                int upstreamErr = 0;
+                SOCKET us = LocalSendCore::detail::ConnectTcpWithTimeout(
+                    "127.0.0.1", serverPort, 3000, nullptr, &upstreamErr);
+                if (us == INVALID_SOCKET) {
+                    closesocket(cs);
+                    return;
+                }
+                std::atomic<bool> stopRelay{false};
+                std::thread c2s([&]() {
+                    char b[2048];
+                    for (;;) {
+                        const int n = recv(cs, b, sizeof(b), 0);
+                        if (n <= 0) break;
+                        if (send(us, b, n, 0) <= 0) break;
+                    }
+                    shutdown(us, SD_SEND);
+                    stopRelay.store(true);
+                });
+                std::thread s2c([&]() {
+                    char b[2048];
+                    for (;;) {
+                        const int n = recv(us, b, sizeof(b), 0);
+                        if (n <= 0) break;
+                        int off = 0;
+                        while (off < n) {
+                            const int chunk = std::min(17, n - off);
+                            if (send(cs, b + off, chunk, 0) <= 0) {
+                                off = n;
+                                break;
+                            }
+                            off += chunk;
+                            Sleep(1);
+                        }
+                    }
+                    shutdown(cs, SD_SEND);
+                });
+                c2s.join();
+                s2c.join();
+                closesocket(us);
+                closesocket(cs);
+                proxyDone.store(true);
+            });
+
+            LocalSendCore::detail::OutboundHttpRequest req;
+            req.ip = "127.0.0.1";
+            req.port = proxyPort;
+            req.useHttps = true;
+            req.expectedFingerprint = cert.Fingerprint();
+            req.method = "POST";
+            req.path = "/api/localsend/v2/register";
+            req.headers.emplace_back("Content-Type", "application/json");
+            req.hasBody = true;
+            req.inlineBody = LocalSendCore::BuildAnnouncementJson(
+                MakeTestPeer("FragClient", "5656565656565656565656565656565656565656565656565656565656565656", 53317),
+                false);
+            req.contentLength = req.inlineBody.size();
+            req.connectTimeoutMs = 5000;
+            req.ioTimeoutMs = 5000;
+
+            const auto res = LocalSendCore::detail::ExecuteOutboundHttp(req);
+            closesocket(proxyListen);
+            proxy.join();
+            CHECK(res.error == LocalSendCore::OutboundHttpError::None);
+            CHECK(res.response.statusCode == 200);
+            CHECK(LocalSendCore::detail::ToLowerAscii(res.peerFingerprintHex) == expectedLower);
+        }
+
+        server.Stop();
+
+        // 3. Mismatched-cert raw TLS server with non-empty PIN delivers ZERO decrypted app bytes
+        {
+            SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            CHECK(listenSock != INVALID_SOCKET);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            CHECK(bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            CHECK(listen(listenSock, 2) == 0);
+            int addrLen = sizeof(addr);
+            CHECK(getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+            const uint16_t rawPort = ntohs(addr.sin_port);
+
+            std::string badFp = expectedLower;
+            badFp[0] = (badFp[0] == '0') ? '1' : '0';
+
+            for (int mode = 0; mode < 2; ++mode) {
+                std::atomic<size_t> totalPlainBytes{0};
+                std::atomic<bool> sawConn{false};
+                std::thread rawSrv([&]() {
+                    SOCKET cs = accept(listenSock, nullptr, nullptr);
+                    if (cs == INVALID_SOCKET) return;
+                    sawConn.store(true);
+                    LocalSendCore::SchannelSession tls;
+                    if (tls.AcceptHandshake(cs, cert.CertContext(), 5000)) {
+                        uint8_t buf[4096];
+                        for (;;) {
+                            const int n = tls.Read(buf, static_cast<int>(sizeof(buf)), 2000);
+                            if (n <= 0) break;
+                            totalPlainBytes.fetch_add(static_cast<size_t>(n));
+                        }
+                        tls.Shutdown();
+                    }
+                    closesocket(cs);
+                });
+
+                if (mode == 0) {
+                    LocalSendCore::detail::OutboundHttpRequest req;
+                    req.ip = "127.0.0.1";
+                    req.port = rawPort;
+                    req.useHttps = true;
+                    req.expectedFingerprint = badFp;
+                    req.method = "POST";
+                    req.path = "/api/localsend/v2/prepare-upload?pin=SECRET_PIN_9876";
+                    req.hasBody = true;
+                    req.inlineBody = "{\"secret\":\"DO_NOT_SEND\"}";
+                    req.contentLength = req.inlineBody.size();
+                    req.connectTimeoutMs = 3000;
+                    req.ioTimeoutMs = 3000;
+
+                    const auto res = LocalSendCore::detail::ExecuteOutboundHttp(req);
+                    rawSrv.join();
+                    CHECK(sawConn.load());
+                    CHECK(res.error == LocalSendCore::OutboundHttpError::CertPinMismatch);
+                    CHECK(totalPlainBytes.load() == 0);
+                } else {
+                    LocalSendCore::PeerInfo self = MakeTestPeer(
+                        "PinSender", "7878787878787878787878787878787878787878787878787878787878787878", 53317);
+                    self.protocol = "https";
+                    LocalSendCore::PeerInfo target = MakeTestPeer("BadPinPeer", badFp, rawPort);
+                    target.ip = "127.0.0.1";
+                    target.protocol = "https";
+
+                    LocalSendCore::FileEntry entry;
+                    entry.id = "txt1";
+                    entry.fileName = "secret.txt";
+                    entry.fileType = "text/plain";
+                    entry.preview = "DO_NOT_LEAK_TEXT";
+                    entry.size = entry.preview.size();
+                    entry.isText = true;
+
+                    std::atomic<bool> done{false};
+                    std::atomic<bool> failed{false};
+                    std::wstring reason;
+                    std::mutex rMu;
+                    LocalSendCore::SendClient sendClient;
+                    LocalSendCore::SendCallbacks cb;
+                    cb.onFailure = [&](const std::wstring& msg) {
+                        {
+                            std::lock_guard<std::mutex> lock(rMu);
+                            reason = msg;
+                        }
+                        failed.store(true);
+                        done.store(true);
+                    };
+                    cb.onSuccess = [&](const std::wstring&) { done.store(true); };
+                    cb.onPinRequired = [&]() { done.store(true); };
+
+                    CHECK(sendClient.StartSend(self, target, {entry}, "SECRET_PIN_9876", std::move(cb)));
+                    CHECK(WaitUntil([&]() { return done.load() && !sendClient.IsSending(); }, 5000));
+                    rawSrv.join();
+                    CHECK(sawConn.load());
+                    CHECK(failed.load());
+                    CHECK(totalPlainBytes.load() == 0);
+                    std::lock_guard<std::mutex> lock(rMu);
+                    const std::string lower = LocalSendCore::detail::ToLowerAscii(LocalSendCore::ToUtf8(reason));
+                    CHECK(lower.find("cert") != std::string::npos);
+                }
+            }
+            closesocket(listenSock);
+        }
+
+        // 4. Closed loopback port -> ConnectRefused with "Connection refused" & "10061",
+        //    plus timeout & TLS failure formatting checks
+        {
+            SOCKET tmp = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            CHECK(tmp != INVALID_SOCKET);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            CHECK(bind(tmp, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            int addrLen = sizeof(addr);
+            CHECK(getsockname(tmp, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+            const uint16_t closedPort = ntohs(addr.sin_port);
+            closesocket(tmp);
+
+            LocalSendCore::detail::OutboundHttpRequest req;
+            req.ip = "127.0.0.1";
+            req.port = closedPort;
+            req.useHttps = true;
+            req.method = "POST";
+            req.path = "/api/localsend/v2/prepare-upload";
+            req.connectTimeoutMs = 5000;
+            req.ioTimeoutMs = 2000;
+            const auto refusedRes = LocalSendCore::detail::ExecuteOutboundHttp(req);
+            CHECK(refusedRes.error == LocalSendCore::OutboundHttpError::ConnectRefused);
+            CHECK(refusedRes.wsaError == WSAECONNREFUSED);
+            const std::wstring refusedMsg = LocalSendCore::FormatOutboundHttpError(refusedRes);
+            CHECK(refusedMsg.find(L"Connection refused") != std::wstring::npos);
+            CHECK(refusedMsg.find(L"10061") != std::wstring::npos);
+
+            LocalSendCore::OutboundHttpResult timeoutRes;
+            timeoutRes.error = LocalSendCore::OutboundHttpError::ConnectTimeout;
+            timeoutRes.wsaError = WSAETIMEDOUT;
+            const std::wstring timeoutMsg = LocalSendCore::FormatOutboundHttpError(timeoutRes);
+            CHECK(timeoutMsg.find(L"timed out") != std::wstring::npos);
+
+            // Live non-TLS server triggers TlsHandshakeFailed with hex SECURITY_STATUS
+            SOCKET plainListen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            CHECK(plainListen != INVALID_SOCKET);
+            addr.sin_port = 0;
+            CHECK(bind(plainListen, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            CHECK(listen(plainListen, 1) == 0);
+            addrLen = sizeof(addr);
+            CHECK(getsockname(plainListen, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+            const uint16_t plainPort = ntohs(addr.sin_port);
+            std::thread plainSrv([&]() {
+                SOCKET cs = accept(plainListen, nullptr, nullptr);
+                if (cs == INVALID_SOCKET) return;
+                char tmpBuf[256];
+                recv(cs, tmpBuf, sizeof(tmpBuf), 0);
+                const char bad[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                SendRawAll(cs, bad);
+                closesocket(cs);
+            });
+            req.port = plainPort;
+            req.useHttps = true;
+            const auto tlsFailRes = LocalSendCore::detail::ExecuteOutboundHttp(req);
+            closesocket(plainListen);
+            plainSrv.join();
+            CHECK(tlsFailRes.error == LocalSendCore::OutboundHttpError::TlsHandshakeFailed);
+            const std::wstring tlsFailMsg = LocalSendCore::FormatOutboundHttpError(tlsFailRes);
+            CHECK(tlsFailMsg.find(L"0x") != std::wstring::npos);
+        }
+
+        // 5. Fragmented HTTP/1.1 responses: 100 Continue + chunked, Content-Length, EOF close
+        {
+            auto makeFragmentedStream = [](const std::string& wire, size_t step) {
+                auto pos = std::make_shared<size_t>(0);
+                LocalSendCore::detail::OutboundStream s;
+                s.read = [wire, step, pos](uint8_t* out, int maxBytes, int) -> int {
+                    if (*pos >= wire.size()) return 0;
+                    const size_t avail = wire.size() - *pos;
+                    const size_t take = std::min({avail, step, static_cast<size_t>(maxBytes)});
+                    memcpy(out, wire.data() + *pos, take);
+                    *pos += take;
+                    return static_cast<int>(take);
+                };
+                s.writeAll = [](const uint8_t*, size_t, int) -> bool { return true; };
+                return s;
+            };
+
+            // 100 Continue + Transfer-Encoding: chunked (2-byte fragments)
+            {
+                const std::string wire =
+                    "HTTP/1.1 100 Continue\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\n"
+                    "Transfer-Encoding: chunked\r\n"
+                    "Content-Type: application/json\r\n\r\n"
+                    "5\r\nHello\r\n"
+                    "7;ext=1\r\n World!\r\n"
+                    "0\r\n\r\n";
+                auto stream = makeFragmentedStream(wire, 2);
+                LocalSendCore::OutboundHttpResponse resp;
+                LocalSendCore::OutboundHttpError err = LocalSendCore::OutboundHttpError::None;
+                CHECK(LocalSendCore::detail::ReadHttpResponse(
+                    stream, 2000, LocalSendCore::kMaxPrepareJsonBytes, nullptr, &resp, &err));
+                CHECK(err == LocalSendCore::OutboundHttpError::None);
+                CHECK(resp.statusCode == 200);
+                CHECK(resp.body == "Hello World!");
+            }
+
+            // Content-Length (3-byte fragments)
+            {
+                const std::string wire =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Length: 9\r\n\r\n"
+                    "123456789";
+                auto stream = makeFragmentedStream(wire, 3);
+                LocalSendCore::OutboundHttpResponse resp;
+                LocalSendCore::OutboundHttpError err = LocalSendCore::OutboundHttpError::None;
+                CHECK(LocalSendCore::detail::ReadHttpResponse(
+                    stream, 2000, LocalSendCore::kMaxPrepareJsonBytes, nullptr, &resp, &err));
+                CHECK(resp.statusCode == 200);
+                CHECK(resp.body == "123456789");
+            }
+
+            // Close-delimited EOF body (1-byte fragments)
+            {
+                const std::string wire =
+                    "HTTP/1.0 200 OK\r\n"
+                    "Connection: close\r\n\r\n"
+                    "eof-body";
+                auto stream = makeFragmentedStream(wire, 1);
+                LocalSendCore::OutboundHttpResponse resp;
+                LocalSendCore::OutboundHttpError err = LocalSendCore::OutboundHttpError::None;
+                CHECK(LocalSendCore::detail::ReadHttpResponse(
+                    stream, 2000, LocalSendCore::kMaxPrepareJsonBytes, nullptr, &resp, &err));
+                CHECK(resp.statusCode == 200);
+                CHECK(resp.body == "eof-body");
+            }
+        }
+
+        cert.Shutdown();
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    RemoveDirRecursive(certDir);
+    RemoveDirRecursive(srcDir);
+    RemoveDirRecursive(saveDir);
+    WSACleanup();
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2936,6 +3373,7 @@ int main() {
     RunTest("PostRegisterPinnedResponseFingerprint", TestPostRegisterPinnedResponseFingerprint);
     RunTest("DiscoveryForceSubnetScan", TestDiscoveryForceSubnetScan);
     RunTest("SchannelPerCallTimeoutOverride", TestSchannelPerCallTimeoutOverride);
+    RunTest("SchannelClientLoopbackAndPinning", TestSchannelClientLoopbackAndPinning);
 
     std::cout << g_passed << "/" << (g_passed + g_failed) << " passed\n";
     return g_failed == 0 ? 0 : 1;
