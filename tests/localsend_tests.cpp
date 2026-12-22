@@ -326,9 +326,39 @@ bool TestHttpRequestHeadAndQuery() {
     CHECK(LocalSendCore::GetHeaderValue(head, "x-custom-header") == "trimmed value");
     CHECK(head.hasContentLength);
     CHECK(head.contentLength == 1024);
+    CHECK(head.hasTransferEncoding);
+    CHECK(head.invalidTransferEncoding);
     CHECK(head.chunked);
     CHECK(head.expectContinue);
     CHECK(LocalSendCore::UrlDecode("a%20b%2Fc%ZZ") == "a b/c%ZZ");
+
+    // Strict RFC 9112 Transfer-Encoding validation cases
+    {
+        LocalSendCore::HttpRequestHead h;
+        CHECK(LocalSendCore::ParseHttpRequestHead(
+            "POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\n\r\n", &h));
+        CHECK(h.hasTransferEncoding && h.chunked && !h.invalidTransferEncoding);
+
+        CHECK(LocalSendCore::ParseHttpRequestHead(
+            "POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: notchunked\r\n\r\n", &h));
+        CHECK(h.hasTransferEncoding && h.invalidTransferEncoding && !h.chunked);
+
+        CHECK(LocalSendCore::ParseHttpRequestHead(
+            "POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", &h));
+        CHECK(h.hasTransferEncoding && h.invalidTransferEncoding && !h.chunked);
+
+        CHECK(LocalSendCore::ParseHttpRequestHead(
+            "POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", &h));
+        CHECK(h.hasTransferEncoding && h.invalidTransferEncoding);
+
+        CHECK(LocalSendCore::ParseHttpRequestHead(
+            "POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n", &h));
+        CHECK(h.hasTransferEncoding && h.invalidTransferEncoding && !h.chunked);
+
+        CHECK(LocalSendCore::ParseHttpRequestHead(
+            "POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: \r\n\r\n", &h));
+        CHECK(h.hasTransferEncoding && h.invalidTransferEncoding && !h.chunked);
+    }
 
     LocalSendCore::HttpRequestHead badHead;
     CHECK(!LocalSendCore::ParseHttpRequestHead("BADREQUESTLINE\r\n\r\n", &badHead));
@@ -1152,6 +1182,46 @@ bool TestHttpServerRegisterAndSmuggling() {
             "5\r\nhello\r\n0\r\n\r\n";
         const SimpleHttpResp smuggleResp = DoRawHttp(port, smuggleReq);
 
+        // Non-chunked / invalid Transfer-Encoding smuggling cases -> 400 Bad Request
+        const SimpleHttpResp smuggleGzipClResp = DoRawHttp(
+            port,
+            "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Content-Length: 5\r\n"
+            "Transfer-Encoding: gzip\r\n"
+            "Connection: close\r\n\r\nhello");
+        const SimpleHttpResp smuggleNotChunkedResp = DoRawHttp(
+            port,
+            "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Transfer-Encoding: notchunked\r\n"
+            "Connection: close\r\n\r\n");
+        const SimpleHttpResp smuggleChunkedGzipResp = DoRawHttp(
+            port,
+            "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Transfer-Encoding: chunked, gzip\r\n"
+            "Connection: close\r\n\r\n");
+        const SimpleHttpResp smuggleDupChunkedResp = DoRawHttp(
+            port,
+            "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Transfer-Encoding: chunked, chunked\r\n"
+            "Connection: close\r\n\r\n0\r\n\r\n");
+        const SimpleHttpResp smuggleMultiLineResp = DoRawHttp(
+            port,
+            "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Transfer-Encoding: gzip\r\n"
+            "Connection: close\r\n\r\n");
+        const SimpleHttpResp smuggleEmptyTeResp = DoRawHttp(
+            port,
+            "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Transfer-Encoding: \r\n"
+            "Connection: close\r\n\r\n");
+
         server.Stop();
 
         CHECK(regResp.status == 200);
@@ -1165,6 +1235,12 @@ bool TestHttpServerRegisterAndSmuggling() {
         CHECK(registeredPeer.fingerprint == "fp-phone-99");
         CHECK(registeredPeer.ip == "127.0.0.1");
         CHECK(smuggleResp.status == 400);
+        CHECK(smuggleGzipClResp.status == 400);
+        CHECK(smuggleNotChunkedResp.status == 400);
+        CHECK(smuggleChunkedGzipResp.status == 400);
+        CHECK(smuggleDupChunkedResp.status == 400);
+        CHECK(smuggleMultiLineResp.status == 400);
+        CHECK(smuggleEmptyTeResp.status == 400);
         return true;
     };
 
@@ -2292,6 +2368,8 @@ bool TestSendClientPinMismatchAndCancel() {
             std::atomic<bool> recvComplete{false};
             std::atomic<bool> sendDone{false};
             std::atomic<bool> sendSucceeded{false};
+            std::mutex failMu;
+            std::wstring failMsg;
 
             LocalSendCore::ServerConfig cfg;
             cfg.preferredPort = basePort;
@@ -2347,7 +2425,11 @@ bool TestSendClientPinMismatchAndCancel() {
                 sendSucceeded.store(true);
                 sendDone.store(true);
             };
-            sendCb.onFailure = [&](const std::wstring&) {
+            sendCb.onFailure = [&](const std::wstring& reason) {
+                {
+                    std::lock_guard<std::mutex> lock(failMu);
+                    failMsg = reason;
+                }
                 sendDone.store(true);
             };
 
@@ -2376,10 +2458,71 @@ bool TestSendClientPinMismatchAndCancel() {
             CHECK(cancelElapsedMs < 3000);
             CHECK(!sendSucceeded.load());
             CHECK(!recvComplete.load());
+            {
+                std::lock_guard<std::mutex> lock(failMu);
+                CHECK(failMsg == L"Transfer cancelled.");
+            }
             CHECK(WaitForFileDeleted(partPath, 3000));
             CHECK(WaitUntil([&]() { return !server.HasActiveSession(); }, 3000));
             CHECK(GetFileAttributesW((saveDir + L"\\large.bin").c_str()) == INVALID_FILE_ATTRIBUTES);
 
+            server.Stop();
+        }
+
+        // Part C: Cancelling HTTPS PIN send during pre-flight/prepare never reports a cert failure
+        {
+            LocalSendCore::ServerConfig cfg;
+            cfg.preferredPort = basePort;
+            cfg.encryption = true;
+            cfg.quickSave = false;
+            cfg.pin = "1234";
+            cfg.saveFolder = saveDir;
+            cfg.cert = cert.CertContext();
+            cfg.getSelfInfo = [&]() {
+                LocalSendCore::PeerInfo p = MakeTestPeer("PinCancelRecv", cert.Fingerprint(), basePort);
+                p.protocol = "https";
+                return p;
+            };
+            LocalSendCore::ServerCallbacks srvCb;
+            srvCb.onIncomingPrompt = [&](const std::string&, const LocalSendCore::PeerInfo&,
+                                         const std::vector<LocalSendCore::FileEntry>&) {};
+            LocalSendCore::HttpServer server;
+            CHECK(server.Start(cfg, srvCb));
+            const uint16_t port = server.BoundPort();
+
+            LocalSendCore::PeerInfo target = MakeTestPeer("PinCancelRecv", cert.Fingerprint(), port);
+            target.ip = "127.0.0.1";
+            target.protocol = "https";
+
+            LocalSendCore::FileEntry msg;
+            msg.id = "m1";
+            msg.fileName = "m.txt";
+            msg.fileType = "text/plain";
+            msg.preview = "cancel-me";
+            msg.size = msg.preview.size();
+            msg.isText = true;
+
+            for (int iter = 0; iter < 10; ++iter) {
+                std::atomic<bool> done{false};
+                std::atomic<bool> sawCertError{false};
+                LocalSendCore::SendClient client;
+                LocalSendCore::SendCallbacks cb;
+                cb.onSuccess = [&](const std::wstring&) { done.store(true); };
+                cb.onPinRequired = [&]() { done.store(true); };
+                cb.onFailure = [&](const std::wstring& reason) {
+                    const std::string lower = LocalSendCore::detail::ToLowerAscii(LocalSendCore::ToUtf8(reason));
+                    if (lower.find("cert") != std::string::npos) {
+                        sawCertError.store(true);
+                    }
+                    done.store(true);
+                };
+                CHECK(client.StartSend(self, target, {msg}, "1234", std::move(cb)));
+                if (iter > 0) Sleep(DWORD(iter));
+                client.Cancel();
+                CHECK(WaitUntil([&]() { return done.load() && !client.IsSending(); }, 3000));
+                CHECK(!sawCertError.load());
+                server.CancelActiveSession();
+            }
             server.Stop();
         }
 
@@ -2470,6 +2613,301 @@ bool TestPostRegisterPinnedResponseFingerprint() {
     return ok;
 }
 
+bool TestDiscoveryForceSubnetScan() {
+    using LocalSendCore::detail::ShouldRunSubnetScan;
+    CHECK(ShouldRunSubnetScan(true, true, true));
+    CHECK(ShouldRunSubnetScan(true, false, true));
+    CHECK(ShouldRunSubnetScan(true, true, false));
+    CHECK(ShouldRunSubnetScan(false, false, true));
+    CHECK(ShouldRunSubnetScan(false, false, false));
+    CHECK(ShouldRunSubnetScan(false, true, false));
+    CHECK(!ShouldRunSubnetScan(false, true, true));
+
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    auto checkImpl = [&]() -> bool {
+        const std::string selfFp = "1010101010101010101010101010101010101010101010101010101010101010";
+        const std::string cachedFp = "2020202020202020202020202020202020202020202020202020202020202020";
+        const std::string newPeerFp = "3030303030303030303030303030303030303030303030303030303030303030";
+
+        SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(listenSock != INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        CHECK(listen(listenSock, 8) == 0);
+        int addrLen = sizeof(addr);
+        CHECK(getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+        const uint16_t port = ntohs(addr.sin_port);
+
+        std::atomic<bool> stopSrv{false};
+        std::atomic<int> regCount{0};
+        std::mutex annMu;
+        std::vector<bool> sawAnnounce;
+        const std::string replyJson = LocalSendCore::BuildAnnouncementJson(
+            MakeTestPeer("NewlyOpened", newPeerFp, port), false);
+
+        std::thread srv([&]() {
+            while (!stopSrv.load(std::memory_order_acquire)) {
+                fd_set fds{};
+                FD_ZERO(&fds);
+                FD_SET(listenSock, &fds);
+                timeval tv{0, 50000};
+                if (select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
+                SOCKET cs = accept(listenSock, nullptr, nullptr);
+                if (cs == INVALID_SOCKET) continue;
+
+                std::string req;
+                char buf[4096];
+                DWORD recvTimeout = 500;
+                setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO,
+                           reinterpret_cast<const char*>(&recvTimeout), sizeof(recvTimeout));
+                size_t headerEnd = std::string::npos;
+                size_t contentLen = 0;
+                bool isTls = false;
+                for (;;) {
+                    const int n = recv(cs, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    if (req.empty() && static_cast<uint8_t>(buf[0]) == 0x16) {
+                        isTls = true;
+                        break;
+                    }
+                    req.append(buf, static_cast<size_t>(n));
+                    if (headerEnd == std::string::npos) {
+                        headerEnd = req.find("\r\n\r\n");
+                        if (headerEnd != std::string::npos) {
+                            LocalSendCore::HttpRequestHead head;
+                            if (LocalSendCore::ParseHttpRequestHead(req.substr(0, headerEnd + 4), &head) &&
+                                head.hasContentLength) {
+                                contentLen = static_cast<size_t>(head.contentLength);
+                            }
+                        }
+                    }
+                    if (headerEnd != std::string::npos && req.size() >= headerEnd + 4 + contentLen) {
+                        break;
+                    }
+                }
+                if (!isTls && headerEnd != std::string::npos) {
+                    const std::string body = req.substr(headerEnd + 4, contentLen);
+                    LocalSendCore::PeerInfo caller;
+                    bool ann = false;
+                    if (LocalSendCore::ParseAnnouncementJson(body, &caller, &ann)) {
+                        std::lock_guard<std::mutex> lock(annMu);
+                        sawAnnounce.push_back(ann);
+                        ++regCount;
+                    }
+                    const std::string resp =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: " + std::to_string(replyJson.size()) + "\r\n"
+                        "Connection: close\r\n\r\n" + replyJson;
+                    SendRawAll(cs, resp);
+                } else if (isTls) {
+                    const std::string badResp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    SendRawAll(cs, badResp);
+                }
+                closesocket(cs);
+            }
+        });
+        struct SrvGuard {
+            std::atomic<bool>& stop;
+            std::thread& t;
+            SOCKET sock;
+            ~SrvGuard() {
+                stop.store(true, std::memory_order_release);
+                if (t.joinable()) t.join();
+                if (sock != INVALID_SOCKET) closesocket(sock);
+            }
+        } srvGuard{stopSrv, srv, listenSock};
+
+        auto hasPeerFp = [](const std::vector<LocalSendCore::PeerInfo>& list, const std::string& fp) {
+            for (const auto& p : list) {
+                if (p.fingerprint == fp) return true;
+            }
+            return false;
+        };
+
+        // Case 1 & 2: receiveEnabled = true with cached peer
+        {
+            LocalSendCore::DiscoveryConfig cfg;
+            cfg.receiveEnabled = true;
+            cfg.preferredPort = port;
+            cfg.getSelfInfo = [&]() { return MakeTestPeer("SelfRecv", selfFp, port); };
+            cfg.scanTargetsOverride = []() { return std::vector<std::string>{"127.0.0.1"}; };
+
+            LocalSendCore::DiscoveryService disc;
+            CHECK(disc.Start(cfg));
+            LocalSendCore::PeerInfo cached = MakeTestPeer("Cached", cachedFp, 53317);
+            cached.ip = "192.168.1.50";
+            disc.RecordPeer(cached);
+
+            // Non-forced refresh skips subnet scan when a peer is cached.
+            disc.RefreshWithSubnetScan(false);
+            Sleep(1850);
+            CHECK(regCount.load() == 0);
+            CHECK(!hasPeerFp(disc.Peers(), newPeerFp));
+
+            // Forced refresh bypasses cached-peer early exit and discovers new peer immediately.
+            disc.RefreshWithSubnetScan(true);
+            CHECK(WaitUntil([&]() { return regCount.load() == 1; }, 3000));
+            CHECK(WaitUntil([&]() { return hasPeerFp(disc.Peers(), newPeerFp); }, 3000));
+            {
+                std::lock_guard<std::mutex> lock(annMu);
+                CHECK(sawAnnounce.size() == 1 && sawAnnounce[0] == true);
+            }
+            disc.Stop();
+        }
+
+        // Case 3: send-only mode (receiveEnabled = false) scans even with cached peer and sends announce=false
+        {
+            regCount.store(0);
+            {
+                std::lock_guard<std::mutex> lock(annMu);
+                sawAnnounce.clear();
+            }
+            LocalSendCore::DiscoveryConfig cfg;
+            cfg.receiveEnabled = false;
+            cfg.preferredPort = port;
+            cfg.getSelfInfo = [&]() { return MakeTestPeer("SelfSendOnly", selfFp, 0); };
+            cfg.scanTargetsOverride = []() { return std::vector<std::string>{"127.0.0.1"}; };
+
+            LocalSendCore::DiscoveryService disc;
+            CHECK(disc.Start(cfg));
+            LocalSendCore::PeerInfo cached = MakeTestPeer("Cached", cachedFp, 53317);
+            cached.ip = "192.168.1.50";
+            disc.RecordPeer(cached);
+
+            const auto start = std::chrono::steady_clock::now();
+            disc.RefreshWithSubnetScan(false);
+            CHECK(WaitUntil([&]() { return regCount.load() == 1; }, 3000));
+            CHECK(WaitUntil([&]() { return hasPeerFp(disc.Peers(), newPeerFp); }, 3000));
+            const auto elapsedMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count();
+            CHECK(elapsedMs < 1200);
+            {
+                std::lock_guard<std::mutex> lock(annMu);
+                CHECK(sawAnnounce.size() == 1 && sawAnnounce[0] == false);
+            }
+            disc.Stop();
+        }
+
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    WSACleanup();
+    return ok;
+}
+
+bool TestSchannelPerCallTimeoutOverride() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    std::wstring tempDir = MakeTempDir(L"tls_timeout");
+    if (tempDir.empty()) {
+        WSACleanup();
+        return false;
+    }
+
+    auto checkImpl = [&]() -> bool {
+        LocalSendCore::CertIdentity cert;
+        CHECK(cert.Initialize(tempDir, true) && cert.CertContext() != nullptr);
+
+        SOCKET listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(listenSock != INVALID_SOCKET);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        CHECK(listen(listenSock, 1) == 0);
+        int addrLen = sizeof(addr);
+        CHECK(getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0);
+        const uint16_t port = ntohs(addr.sin_port);
+
+        std::atomic<bool> handshakeDone{false};
+        std::atomic<int> readResult{0};
+        std::atomic<long long> readElapsedMs{0};
+        std::atomic<bool> writeOk{false};
+
+        std::thread srv([&]() {
+            SOCKET cs = accept(listenSock, nullptr, nullptr);
+            if (cs == INVALID_SOCKET) return;
+            LocalSendCore::SchannelSession tls;
+            // Handshake uses 5000ms default timeout; Read below overrides to 150ms.
+            if (!tls.AcceptHandshake(cs, cert.CertContext(), 5000)) {
+                closesocket(cs);
+                return;
+            }
+            handshakeDone.store(true);
+            // First consume the HTTP request headers sent by WinHttpSendRequest.
+            uint8_t buf[1024];
+            std::string req;
+            while (req.find("\r\n\r\n") == std::string::npos) {
+                const int hn = tls.Read(buf, static_cast<int>(sizeof(buf)), 2000);
+                if (hn <= 0) {
+                    tls.Shutdown();
+                    closesocket(cs);
+                    return;
+                }
+                req.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(hn));
+            }
+            // Now client withholds the 10-byte body: Read must time out in ~150ms, not 5000ms.
+            const auto t0 = std::chrono::steady_clock::now();
+            const int r = tls.Read(buf, static_cast<int>(sizeof(buf)), 150);
+            readElapsedMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count());
+            readResult.store(r);
+            const char resp[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            writeOk.store(tls.WriteAll(reinterpret_cast<const uint8_t*>(resp), sizeof(resp) - 1, 500));
+            tls.Shutdown();
+            closesocket(cs);
+        });
+
+        HINTERNET hSession = WinHttpOpen(L"LocalSendTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        HINTERNET hConnect = hSession ? WinHttpConnect(hSession, L"127.0.0.1", port, 0) : nullptr;
+        HINTERNET hRequest = hConnect ? WinHttpOpenRequest(hConnect, L"POST", L"/slow",
+                                                           nullptr, WINHTTP_NO_REFERER,
+                                                           WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                           WINHTTP_FLAG_SECURE) : nullptr;
+        CHECK(hRequest != nullptr);
+        WinHttpSetTimeouts(hRequest, 3000, 3000, 3000, 3000);
+        DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                         SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
+
+        // Send headers with dwOptionalLength = 0 and total = 10, then hold silent so server Read times out.
+        const bool sent = WinHttpSendRequest(hRequest, L"Connection: close\r\n", DWORD(-1),
+                                             WINHTTP_NO_REQUEST_DATA, 0, 10, 0) != FALSE;
+        CHECK(sent);
+        CHECK(WaitUntil([&]() { return handshakeDone.load(); }, 3000));
+        // Wait for server Read(..., 150) to return before closing client handle.
+        srv.join();
+        closesocket(listenSock);
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        cert.Shutdown();
+
+        CHECK(readResult.load() < 0);
+        CHECK(readElapsedMs.load() < 1200);
+        CHECK(writeOk.load());
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    RemoveDirRecursive(tempDir);
+    WSACleanup();
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2496,6 +2934,8 @@ int main() {
     RunTest("SendClientHttpsFlows", TestSendClientHttpsFlows);
     RunTest("SendClientPinMismatchAndCancel", TestSendClientPinMismatchAndCancel);
     RunTest("PostRegisterPinnedResponseFingerprint", TestPostRegisterPinnedResponseFingerprint);
+    RunTest("DiscoveryForceSubnetScan", TestDiscoveryForceSubnetScan);
+    RunTest("SchannelPerCallTimeoutOverride", TestSchannelPerCallTimeoutOverride);
 
     std::cout << g_passed << "/" << (g_passed + g_failed) << " passed\n";
     return g_failed == 0 ? 0 : 1;

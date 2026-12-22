@@ -1135,6 +1135,8 @@ struct HttpRequestHead {
     std::vector<std::pair<std::string, std::string>> headers;
     uint64_t contentLength = 0;
     bool hasContentLength = false;
+    bool hasTransferEncoding = false;
+    bool invalidTransferEncoding = false;
     bool chunked = false;
     bool expectContinue = false;
 };
@@ -1632,6 +1634,7 @@ inline bool ParseHttpRequestHead(std::string_view rawHead, HttpRequestHead* out)
         out->query = out->target.substr(qPos + 1);
     }
 
+    std::vector<std::string> transferCodings;
     size_t pos = lineEnd + 2;
     while (pos < rawHead.size()) {
         size_t next = rawHead.find("\r\n", pos);
@@ -1659,8 +1662,25 @@ inline bool ParseHttpRequestHead(std::string_view rawHead, HttpRequestHead* out)
             out->hasContentLength = true;
             out->contentLength = parsedLen;
         } else if (name == "transfer-encoding") {
-            if (detail::ToLowerAscii(value).find("chunked") != std::string::npos) {
-                out->chunked = true;
+            out->hasTransferEncoding = true;
+            size_t tPos = 0;
+            bool sawTokenInLine = false;
+            while (tPos <= value.size()) {
+                size_t comma = value.find(',', tPos);
+                if (comma == std::string::npos) comma = value.size();
+                std::string token = detail::ToLowerAscii(
+                    detail::TrimOws(std::string_view(value).substr(tPos, comma - tPos)));
+                if (token.empty()) {
+                    out->invalidTransferEncoding = true;
+                } else {
+                    sawTokenInLine = true;
+                    transferCodings.push_back(std::move(token));
+                }
+                if (comma == value.size()) break;
+                tPos = comma + 1;
+            }
+            if (!sawTokenInLine) {
+                out->invalidTransferEncoding = true;
             }
         } else if (name == "expect") {
             if (detail::ToLowerAscii(value) == "100-continue") {
@@ -1668,6 +1688,26 @@ inline bool ParseHttpRequestHead(std::string_view rawHead, HttpRequestHead* out)
             }
         }
         out->headers.emplace_back(std::move(name), std::move(value));
+    }
+    if (out->hasTransferEncoding) {
+        size_t chunkedCount = 0;
+        for (size_t i = 0; i < transferCodings.size(); ++i) {
+            if (transferCodings[i] == "chunked") {
+                ++chunkedCount;
+                if (chunkedCount > 1 || i + 1 != transferCodings.size()) {
+                    out->invalidTransferEncoding = true;
+                }
+            } else {
+                // Only "chunked" transfer coding is supported.
+                out->invalidTransferEncoding = true;
+            }
+        }
+        if (transferCodings.empty()) {
+            out->invalidTransferEncoding = true;
+        }
+        if (chunkedCount > 0 && !transferCodings.empty() && transferCodings.back() == "chunked") {
+            out->chunked = true;
+        }
     }
     return true;
 }
@@ -2746,7 +2786,7 @@ class SchannelSession {
         return true;
     }
 
-    int Read(uint8_t* out, int maxBytes) {
+    int Read(uint8_t* out, int maxBytes, int timeoutMs = -1) {
         if (!out || maxBytes <= 0) return -1;
         if (!connected_) return eof_ ? 0 : -1;
 
@@ -2763,7 +2803,8 @@ class SchannelSession {
         }
         if (eof_) return 0;
 
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs_);
+        const int effTimeoutMs = (timeoutMs < 0) ? timeoutMs_ : timeoutMs;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(effTimeoutMs);
         constexpr size_t kMaxEncBufBytes = 1024 * 1024;
         uint8_t recvTmp[32768];
 
@@ -2851,7 +2892,7 @@ class SchannelSession {
         }
     }
 
-    bool WriteAll(const uint8_t* data, size_t len) {
+    bool WriteAll(const uint8_t* data, size_t len, int timeoutMs = -1) {
         if (!connected_ || eof_) return false;
         if (len == 0) return true;
         if (!data) return false;
@@ -2860,7 +2901,8 @@ class SchannelSession {
         const size_t headerSz = streamSizes_.cbHeader;
         const size_t trailerSz = streamSizes_.cbTrailer;
         std::vector<uint8_t> record(headerSz + maxMsg + trailerSz);
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs_);
+        const int effTimeoutMs = (timeoutMs < 0) ? timeoutMs_ : timeoutMs;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(effTimeoutMs);
 
         size_t offset = 0;
         while (offset < len) {
@@ -3446,7 +3488,7 @@ class HttpServer {
 
         int Read(uint8_t* out, int cap, int timeoutMs) {
             if (useTls) {
-                return tls.Read(out, cap);
+                return tls.Read(out, cap, timeoutMs);
             }
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
@@ -3456,7 +3498,7 @@ class HttpServer {
         bool WriteAll(const uint8_t* data, size_t len, int timeoutMs) {
             if (len == 0) return true;
             if (useTls) {
-                return tls.WriteAll(data, len);
+                return tls.WriteAll(data, len, timeoutMs);
             }
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
@@ -3796,8 +3838,10 @@ class HttpServer {
             SendHttpResponse(&stream, 400, "Bad Request");
             return;
         }
-        // RFC 9112 §6.3: reject conflicting Transfer-Encoding: chunked + Content-Length.
-        if (head.chunked && head.hasContentLength) {
+        // RFC 9112 §6.3: reject conflicting Transfer-Encoding + Content-Length
+        // and any invalid/unsupported/duplicate/non-final Transfer-Encoding coding.
+        if (head.hasTransferEncoding &&
+            (head.hasContentLength || head.invalidTransferEncoding || !head.chunked)) {
             SendHttpResponse(&stream, 400, "Bad Request");
             return;
         }
@@ -4979,10 +5023,19 @@ class PeerTable {
     std::unordered_map<std::string, PeerInfo> peers_;
 };
 
+namespace detail {
+
+inline bool ShouldRunSubnetScan(bool force, bool receiveEnabled, bool hasCachedPeers) {
+    return force || !receiveEnabled || !hasCachedPeers;
+}
+
+}  // namespace detail
+
 struct DiscoveryConfig {
     std::function<PeerInfo()> getSelfInfo;
     bool receiveEnabled = true;
     uint16_t preferredPort = kDefaultPort;
+    std::function<std::vector<std::string>()> scanTargetsOverride;
 };
 
 class DiscoveryService {
@@ -5109,7 +5162,7 @@ class DiscoveryService {
         announceRequested_.store(true, std::memory_order_release);
     }
 
-    void RefreshWithSubnetScan() {
+    void RefreshWithSubnetScan(bool force = false) {
         AnnounceNow();
         std::lock_guard<std::mutex> joinLock(scanJoinMu_);
         std::thread oldScan;
@@ -5130,8 +5183,8 @@ class DiscoveryService {
                 scanRunning_ = false;
                 return;
             }
-            scanThread_ = std::thread([this]() {
-                RunSubnetScanLoop();
+            scanThread_ = std::thread([this, force]() {
+                RunSubnetScanLoop(force);
                 std::lock_guard<std::mutex> doneLock(mu_);
                 scanRunning_ = false;
             });
@@ -5331,8 +5384,10 @@ class DiscoveryService {
         }
     }
 
-    void RunSubnetScanLoop() {
-        {
+    void RunSubnetScanLoop(bool force = false) {
+        const DiscoveryConfig initialCfg = SnapshotConfig();
+        const bool bypassWait = force || !initialCfg.receiveEnabled;
+        if (!bypassWait) {
             std::unique_lock<std::mutex> lock(mu_);
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::milliseconds(kSubnetScanWaitMs);
@@ -5341,21 +5396,35 @@ class DiscoveryService {
             });
         }
         if (stopping_.load(std::memory_order_acquire)) return;
-        if (!peerTable_.Snapshot().empty()) return;
+        const DiscoveryConfig cfg = SnapshotConfig();
+        if (!detail::ShouldRunSubnetScan(force, cfg.receiveEnabled, !peerTable_.Snapshot().empty())) {
+            return;
+        }
 
-        const auto primary = detail::SelectPrimaryIpv4Adapter(detail::EnumerateActiveIpv4Adapters());
-        if (!primary.has_value()) return;
+        std::vector<std::string> targets;
+        if (cfg.scanTargetsOverride) {
+            targets = cfg.scanTargetsOverride();
+        } else {
+            const auto primary = detail::SelectPrimaryIpv4Adapter(detail::EnumerateActiveIpv4Adapters());
+            if (!primary.has_value()) return;
 
-        const uint32_t selfHost = ntohl(primary->addr.s_addr);
-        const uint32_t netBase = selfHost & 0xFFFFFF00u;
-        const uint8_t selfLastOctet = static_cast<uint8_t>(selfHost & 0xFFu);
+            const uint32_t selfHost = ntohl(primary->addr.s_addr);
+            const uint32_t netBase = selfHost & 0xFFFFFF00u;
+            const uint8_t selfLastOctet = static_cast<uint8_t>(selfHost & 0xFFu);
+            targets.reserve(254);
+            for (uint32_t host = 1; host <= 254u; ++host) {
+                if (host == selfLastOctet) continue;
+                in_addr targetAddr{};
+                targetAddr.s_addr = htonl(netBase | host);
+                targets.push_back(detail::FormatIpv4Addr(targetAddr));
+            }
+        }
+        if (targets.empty()) return;
 
         const PeerInfo self = SnapshotSelfInfo();
         if (self.fingerprint.empty()) return;
-        const std::string regBody = BuildAnnouncementJson(self, SnapshotConfig().receiveEnabled);
-        const uint16_t scanPort = SnapshotConfig().preferredPort
-                                      ? SnapshotConfig().preferredPort
-                                      : kDefaultPort;
+        const std::string regBody = BuildAnnouncementJson(self, cfg.receiveEnabled);
+        const uint16_t scanPort = cfg.preferredPort ? cfg.preferredPort : kDefaultPort;
 
         HINTERNET hSession = WinHttpOpen(L"DynamicIsland-LocalSend/2.1",
                                          WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -5363,20 +5432,17 @@ class DiscoveryService {
                                          WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession) return;
 
-        std::atomic<uint32_t> nextHost{1};
+        std::atomic<size_t> nextIdx{0};
+        const size_t workerCount = std::min(kMaxScanWorkers, targets.size());
         std::vector<std::thread> workers;
-        workers.reserve(kMaxScanWorkers);
-        for (size_t w = 0; w < kMaxScanWorkers; ++w) {
+        workers.reserve(workerCount);
+        for (size_t w = 0; w < workerCount; ++w) {
             workers.emplace_back([&]() {
                 for (;;) {
                     if (stopping_.load(std::memory_order_acquire)) break;
-                    const uint32_t host = nextHost.fetch_add(1, std::memory_order_relaxed);
-                    if (host > 254u) break;
-                    if (host == selfLastOctet) continue;
-
-                    in_addr targetAddr{};
-                    targetAddr.s_addr = htonl(netBase | host);
-                    const std::string ip = detail::FormatIpv4Addr(targetAddr);
+                    const size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= targets.size()) break;
+                    const std::string& ip = targets[idx];
 
                     PeerInfo found;
                     auto res = detail::PostRegisterRequest(
@@ -5689,8 +5755,16 @@ class SendClient {
                                      : L"Failed to reach recipient.";
                     break;
                 }
+                if (cancelled_.load(std::memory_order_acquire)) {
+                    failReason = L"Transfer cancelled.";
+                    break;
+                }
                 if (!detail::CheckWinHttpPinResult(preScope.Get(), prePinCtx) ||
                     !VerifyWinHttpServerCertFingerprint(preScope.Get(), expectedFp)) {
+                    if (cancelled_.load(std::memory_order_acquire)) {
+                        failReason = L"Transfer cancelled.";
+                        break;
+                    }
                     certFailed = true;
                     failReason = L"Certificate verification failed: recipient fingerprint mismatch.";
                     break;
@@ -5739,7 +5813,15 @@ class SendClient {
                                      : L"Failed to reach recipient.";
                     break;
                 }
+                if (cancelled_.load(std::memory_order_acquire)) {
+                    failReason = L"Transfer cancelled.";
+                    break;
+                }
                 if (useHttps && !detail::CheckWinHttpPinResult(reqScope.Get(), pinCtx)) {
+                    if (cancelled_.load(std::memory_order_acquire)) {
+                        failReason = L"Transfer cancelled.";
+                        break;
+                    }
                     certFailed = true;
                     failReason = L"Certificate verification failed: recipient fingerprint mismatch.";
                     break;
@@ -5883,7 +5965,17 @@ class SendClient {
                     allUploaded = false;
                     break;
                 }
+                if (cancelled_.load(std::memory_order_acquire)) {
+                    failReason = L"Transfer cancelled.";
+                    allUploaded = false;
+                    break;
+                }
                 if (useHttps && !detail::CheckWinHttpPinResult(reqScope.Get(), pinCtx)) {
+                    if (cancelled_.load(std::memory_order_acquire)) {
+                        failReason = L"Transfer cancelled.";
+                        allUploaded = false;
+                        break;
+                    }
                     certFailed = true;
                     failReason = L"Certificate verification failed: recipient fingerprint mismatch.";
                     allUploaded = false;
@@ -28127,7 +28219,7 @@ void StartSongRecognition(HWND hwnd) {
     std::thread(ShazamId::Worker, id, s.songIdUseMic, s.songIdSeconds).detach();
 }
 
-void CopyTextToClipboard(HWND hwnd, const std::wstring& text);  // defined with the File Tray
+bool CopyTextToClipboard(HWND hwnd, const std::wstring& text);  // defined with the File Tray
 
 // Short label for the hint line on the result card and the menu entries.
 const wchar_t* SongIdActionLabel(SongIdAction action) {
@@ -28447,7 +28539,8 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
                 }
             }
             snap.bytesTotal = totalBytes;
-            snap.expiresAt = NowSeconds() + 60.0;
+            // Slightly longer than HttpServer::kPromptTimeoutSeconds (60s) so the server owns expiry.
+            snap.expiresAt = NowSeconds() + 65.0;
             g_state.localSend = std::move(snap);
         }
         g_clickExpanded = true;
@@ -28551,6 +28644,15 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
             if (risky) {
                 sub = L"Program \u00B7 " + sub;
             }
+            struct ComInitGuard {
+                HRESULT hr;
+                ComInitGuard() : hr(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)) {}
+                ~ComInitGuard() {
+                    if (SUCCEEDED(hr)) CoUninitialize();
+                }
+                ComInitGuard(const ComInitGuard&) = delete;
+                ComInitGuard& operator=(const ComInitGuard&) = delete;
+            } comGuard;
             const PixelsRef icon = LocalTransfer::IconForPath(firstPath);
             {
                 std::lock_guard lock(g_stateMutex);
@@ -29216,7 +29318,7 @@ void HandleLocalSendClick(HWND hwnd, int xPos, int yPos) {
             return;
         case LocalSendHitKind::Refresh:
         case LocalSendHitKind::Retry:
-            g_localSend.discovery.RefreshWithSubnetScan();
+            g_localSend.discovery.RefreshWithSubnetScan(true);
             {
                 std::vector<LocalSendCore::PeerInfo> peers = g_localSend.discovery.Peers();
                 std::lock_guard lock(g_stateMutex);
@@ -29273,8 +29375,23 @@ void HandleLocalSendClick(HWND hwnd, int xPos, int yPos) {
                     sid = g_localSend.activeIncomingSessionId;
                 }
             }
-            if (!sid.empty()) {
-                g_localSend.server.RespondToPrompt(sid, true);
+            if (!sid.empty() && g_localSend.server.RespondToPrompt(sid, true)) {
+                {
+                    std::lock_guard lock(g_stateMutex);
+                    if (g_localSend.activeIncomingSessionId == sid &&
+                        g_state.localSend.phase == LocalSendPhase::IncomingPrompt) {
+                        auto& snap = g_state.localSend;
+                        snap.phase = LocalSendPhase::Receiving;
+                        snap.expiresAt = 0.0;
+                        snap.currentFileName = L"Waiting for sender...";
+                        snap.bytesTransferred = 0;
+                        snap.speedBps = 0.0;
+                        snap.collapsed = false;
+                        snap.silentReceive = g_manuallyHidden.load() ||
+                                             g_isFullscreen.load(std::memory_order_relaxed);
+                    }
+                }
+                g_layoutDirty = true;
             }
             return;
         }
@@ -42958,26 +43075,31 @@ void AddTextToFileTray(const std::wstring& rawText) {
     }
 }
 
-void CopyTextToClipboard(HWND hwnd, const std::wstring& text) {
+bool CopyTextToClipboard(HWND hwnd, const std::wstring& text) {
     if (text.empty() || !OpenClipboard(hwnd)) {
-        return;
+        return false;
     }
-    EmptyClipboard();
-    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (mem) {
-        void* dst = GlobalLock(mem);
-        if (dst) {
-            memcpy(dst, text.c_str(), bytes);
-            GlobalUnlock(mem);
-            if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+    bool ok = false;
+    if (EmptyClipboard()) {
+        const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (mem) {
+            void* dst = GlobalLock(mem);
+            if (dst) {
+                memcpy(dst, text.c_str(), bytes);
+                GlobalUnlock(mem);
+                if (SetClipboardData(CF_UNICODETEXT, mem)) {
+                    ok = true;
+                } else {
+                    GlobalFree(mem);
+                }
+            } else {
                 GlobalFree(mem);
             }
-        } else {
-            GlobalFree(mem);
         }
     }
     CloseClipboard();
+    return ok;
 }
 
 // Pastes whatever is on the clipboard into the tray: copied files first
@@ -43816,8 +43938,7 @@ void ClipCopyBack(HWND hwnd, uint64_t id) {
     if (!found) return;
     bool ok = false;
     if (item.kind == ClipCore::ClipKind::Text) {
-        CopyTextToClipboard(hwnd, item.text);
-        ok = true;
+        ok = CopyTextToClipboard(hwnd, item.text);
     } else if (item.kind == ClipCore::ClipKind::Image && !item.paths.empty()) {
         ok = CopyFileToClipboard(hwnd, item.paths[0], true);  // as a picture and as a PNG file (no pill: the row says it)
     } else if (item.kind == ClipCore::ClipKind::Files && OpenClipboardRetry(hwnd)) {
@@ -44393,12 +44514,13 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         return TRUE;
                     }
                     {
-                        bool lsActive = false;
+                        bool lsPrimary = false;
                         {
                             std::lock_guard lock(g_stateMutex);
-                            lsActive = LocalSendLayout::IsActive(g_state.localSend, settings, NowSeconds());
+                            const auto k = ChooseActivities(g_state, settings, NowSeconds());
+                            lsPrimary = !k.empty() && k[0] == IslandKind::LocalSend;
                         }
-                        if (lsActive) {
+                        if (lsPrimary) {
                             const LocalSendHitKind lsHit = LocalSendHitAt(dp.x, dp.y);
                             if (lsHit == LocalSendHitKind::PinBox) {
                                 SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
@@ -44581,12 +44703,13 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             {
-                bool lsActive = false;
+                bool lsPrimary = false;
                 {
                     std::lock_guard lock(g_stateMutex);
-                    lsActive = LocalSendLayout::IsActive(g_state.localSend, settings, NowSeconds());
+                    const auto k = ChooseActivities(g_state, settings, NowSeconds());
+                    lsPrimary = !k.empty() && k[0] == IslandKind::LocalSend;
                 }
-                if (lsActive) {
+                if (lsPrimary) {
                     int lsPeer = -1;
                     const int lsKind = static_cast<int>(LocalSendHitAt(xPos, yPos, &lsPeer));
                     const bool changed = (g_localSendHoverKind.exchange(lsKind) != lsKind) |
@@ -44882,14 +45005,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     if (drop.pinnedText) {
                         if (button == 0) {
                             if (!drop.copyText.empty()) {
-                                const DWORD seqBefore = GetClipboardSequenceNumber();
-                                CopyTextToClipboard(hwnd, drop.copyText);
-                                const DWORD seqAfter = GetClipboardSequenceNumber();
-                                if (seqAfter != seqBefore) {
-                                    g_ownClipboardSeq.store(seqAfter);
+                                if (CopyTextToClipboard(hwnd, drop.copyText)) {
+                                    g_ownClipboardSeq.store(GetClipboardSequenceNumber());
                                     LocalTransfer::SetPill(DropMode::Info, L"Copied", L"Copied text to clipboard", 2.0);
                                 } else {
-                                    // Clipboard stayed unchanged (likely busy); keep the banner pinned.
+                                    // Clipboard copy failed (likely busy); keep the banner pinned.
                                     std::lock_guard lock(g_stateMutex);
                                     g_state.drop.subtitle = L"Clipboard busy \u00B7 click Copy to retry";
                                     g_layoutDirty = true;
