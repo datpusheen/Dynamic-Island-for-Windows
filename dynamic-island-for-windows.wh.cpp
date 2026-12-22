@@ -1,6 +1,6 @@
 // ==WindhawkMod==
-// @id              dynamic-island
-// @name            Dynamic Island by pishun
+// @id              dynamic-island-for-windows
+// @name            Dynamic Island for Windows
 // @description     A living, breathing pill overlay inspired by iPhone's Dynamic Island. Reacts to media, downloads, clipboard, battery, and more.
 // @version         1.5.1.3
 // @author          datpusheen
