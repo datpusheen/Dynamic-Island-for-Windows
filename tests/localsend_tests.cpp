@@ -113,6 +113,8 @@ bool TestSanitizeRelativePathRejects() {
         "dir /file.txt",
         "dir./file.txt",
         "con.png",
+        "CON .png",
+        "nul   .txt",
         "a/NUL/b.txt",
         "lpt9.tar.gz",
         "CON",
@@ -330,6 +332,11 @@ bool TestHttpRequestHeadAndQuery() {
 
     LocalSendCore::HttpRequestHead badHead;
     CHECK(!LocalSendCore::ParseHttpRequestHead("BADREQUESTLINE\r\n\r\n", &badHead));
+    CHECK(!LocalSendCore::ParseHttpRequestHead("GET / HTTP/1.999\r\nHost: x\r\n\r\n", &badHead));
+    CHECK(!LocalSendCore::ParseHttpRequestHead("GET / HTTP/1.1 extra\r\nHost: x\r\n\r\n", &badHead));
+    CHECK(!LocalSendCore::ParseHttpRequestHead("GET / HTTP/1.1\nHost: x\r\n\r\n", &badHead));
+    CHECK(!LocalSendCore::ParseHttpRequestHead("GET / HTTP/1.1\r\nHost: a\nContent-Length: 5\r\n\r\n", &badHead));
+    CHECK(!LocalSendCore::ParseHttpRequestHead("GET / HTTP/1.1\r\nHost: a\rContent-Length: 5\r\n\r\n", &badHead));
     return true;
 }
 

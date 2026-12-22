@@ -1209,7 +1209,8 @@ inline int HexDigit(char c) {
 
 inline bool IsDosReservedBaseName(std::wstring_view segment) {
     const size_t dot = segment.find(L'.');
-    const std::wstring_view base = (dot == std::wstring_view::npos) ? segment : segment.substr(0, dot);
+    std::wstring_view base = (dot == std::wstring_view::npos) ? segment : segment.substr(0, dot);
+    while (!base.empty() && base.back() == L' ') base.remove_suffix(1);
     if (base.size() < 3 || base.size() > 4) return false;
 
     wchar_t upper[5] = {};
@@ -1561,6 +1562,9 @@ inline bool ParseHttpRequestHead(std::string_view rawHead, HttpRequestHead* out)
     const size_t lineEnd = rawHead.find("\r\n");
     if (lineEnd == std::string_view::npos) return false;
     const std::string_view reqLine = rawHead.substr(0, lineEnd);
+    if (reqLine.find('\r') != std::string_view::npos || reqLine.find('\n') != std::string_view::npos) {
+        return false;
+    }
 
     const size_t sp1 = reqLine.find(' ');
     if (sp1 == std::string_view::npos || sp1 == 0) return false;
@@ -1570,7 +1574,7 @@ inline bool ParseHttpRequestHead(std::string_view rawHead, HttpRequestHead* out)
     out->method = std::string(reqLine.substr(0, sp1));
     out->target = std::string(reqLine.substr(sp1 + 1, sp2 - sp1 - 1));
     const std::string_view version = reqLine.substr(sp2 + 1);
-    if (!version.starts_with("HTTP/1.")) return false;
+    if (version != "HTTP/1.0" && version != "HTTP/1.1") return false;
 
     const size_t qPos = out->target.find('?');
     if (qPos == std::string::npos) {
@@ -1588,6 +1592,9 @@ inline bool ParseHttpRequestHead(std::string_view rawHead, HttpRequestHead* out)
         pos = (next == rawHead.size()) ? rawHead.size() : next + 2;
 
         if (line.empty()) break;
+        if (line.find('\r') != std::string_view::npos || line.find('\n') != std::string_view::npos) {
+            return false;
+        }
         const size_t colon = line.find(':');
         if (colon == std::string_view::npos || colon == 0) return false;
         const std::string_view rawName = line.substr(0, colon);
