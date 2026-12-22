@@ -12,3 +12,7 @@ desktop-live-overlay.wh.cpp
 .worktrees/
 .superpowers/
 tests/.build/
+
+# Local agent skills and Spec Kit workspace
+.agents/
+.specify/
