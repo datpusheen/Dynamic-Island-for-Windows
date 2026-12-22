@@ -28200,8 +28200,10 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
             snap.speedBps = speedBps;
             snap.expiresAt = 0.0;
         }
-        g_layoutDirty = true;
-        TriggerNudge();
+        if (!g_manuallyHidden.load() && !g_isFullscreen.load(std::memory_order_relaxed)) {
+            g_layoutDirty = true;
+            TriggerNudge();
+        }
     };
     cb.onReceiveComplete = [](const std::string& sessionId,
                               const LocalSendCore::PeerInfo&,
@@ -28216,8 +28218,10 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
             g_localSend.activeIncomingSessionId.clear();
             g_localSend.snapshot = LocalSendSnapshot{};
         }
-        g_layoutDirty = true;
-        TriggerNudge();
+        if (!g_manuallyHidden.load() && !g_isFullscreen.load(std::memory_order_relaxed)) {
+            g_layoutDirty = true;
+            TriggerNudge();
+        }
         // Never log textPayload contents or PIN values.
         Wh_Log(L"LocalSend: receive complete (%zu file(s), text=%d).",
                savedPaths.size(), textPayload.empty() ? 0 : 1);
@@ -28232,8 +28236,10 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
             g_localSend.activeIncomingSessionId.clear();
             g_localSend.snapshot = LocalSendSnapshot{};
         }
-        g_layoutDirty = true;
-        TriggerNudge();
+        if (!g_manuallyHidden.load() && !g_isFullscreen.load(std::memory_order_relaxed)) {
+            g_layoutDirty = true;
+            TriggerNudge();
+        }
         Wh_Log(L"LocalSend: receive failed: %s", reason.c_str());
     };
     return cb;
@@ -28398,9 +28404,10 @@ void SyncLocalSendServices(const Settings& next) {
                 }
             }
 
+            const bool effectiveReceive = next.localSendReceiveEnabled && g_localSend.serverRunning;
             LocalSendCore::DiscoveryConfig dcfg;
             dcfg.getSelfInfo = BuildLocalSendSelfInfo;
-            dcfg.receiveEnabled = next.localSendReceiveEnabled;
+            dcfg.receiveEnabled = effectiveReceive;
             dcfg.preferredPort = static_cast<uint16_t>(next.localSendPort);
 
             if (!g_localSend.discoveryRunning ||
@@ -28412,7 +28419,7 @@ void SyncLocalSendServices(const Settings& next) {
                 if (g_localSend.discovery.Start(dcfg)) {
                     g_localSend.discoveryRunning = true;
                     g_localSend.discoveryPreferredPort = next.localSendPort;
-                    g_localSend.discoveryReceiveEnabled = next.localSendReceiveEnabled;
+                    g_localSend.discoveryReceiveEnabled = effectiveReceive;
                 } else {
                     g_localSend.discoveryRunning = false;
                     g_localSend.discoveryPreferredPort = 0;
@@ -28421,10 +28428,10 @@ void SyncLocalSendServices(const Settings& next) {
                 }
             } else {
                 const bool receiveJustEnabled =
-                    next.localSendReceiveEnabled && !g_localSend.discoveryReceiveEnabled;
+                    effectiveReceive && !g_localSend.discoveryReceiveEnabled;
                 g_localSend.discovery.UpdateConfig(dcfg);
-                g_localSend.discoveryReceiveEnabled = next.localSendReceiveEnabled;
-                if (receiveJustEnabled || (needCertInit && next.localSendReceiveEnabled)) {
+                g_localSend.discoveryReceiveEnabled = effectiveReceive;
+                if (receiveJustEnabled || (needCertInit && effectiveReceive)) {
                     g_localSend.discovery.AnnounceNow();
                 }
             }
