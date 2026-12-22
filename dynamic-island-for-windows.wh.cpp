@@ -3932,7 +3932,10 @@ class HttpServer {
                 }
                 af.expectedSize = req.files[i].size;
                 af.fileIndex = static_cast<int>(i);
-                session->fileIndexById[af.id] = i;
+                if (!session->fileIndexById.emplace(af.id, i).second) {
+                    SendHttpResponse(stream, 400, "Bad Request");
+                    return;
+                }
                 session->files.push_back(std::move(af));
             }
         }
@@ -4115,6 +4118,8 @@ class HttpServer {
         bool sendReply = true;
         std::vector<std::wstring> completedPaths;
         bool fireComplete = false;
+        bool fireFail = false;
+        std::wstring failMsg;
 
         {
             HANDLE hFile = INVALID_HANDLE_VALUE;
@@ -4431,6 +4436,13 @@ class HttpServer {
                     if (session->cancelled || stopping_.load(std::memory_order_acquire)) {
                         if (activeSession_.get() == session.get() &&
                             session->inFlightUploads == 0 && !session->waitingPrompt) {
+                            if (!session->failedNotified && !session->completed) {
+                                session->failedNotified = true;
+                                fireFail = true;
+                                failMsg = session->failReason.empty()
+                                              ? L"Transfer cancelled."
+                                              : session->failReason;
+                            }
                             activeSession_.reset();
                         }
                         httpStatus = 409;
@@ -4450,6 +4462,9 @@ class HttpServer {
 
         if (fireComplete && cb.onReceiveComplete) {
             cb.onReceiveComplete(sessionId, sender, completedPaths, L"");
+        }
+        if (fireFail && cb.onReceiveFailed) {
+            cb.onReceiveFailed(sessionId, failMsg);
         }
         if (sendReply) {
             SendHttpResponse(stream, httpStatus, httpReason);

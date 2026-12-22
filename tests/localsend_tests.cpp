@@ -1318,6 +1318,16 @@ bool TestHttpServerPrepareUploadPolicies() {
         CHECK(DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=1234", badReq).status == 400);
         CHECK(!server.HasActiveSession());
 
+        // 6b. Duplicate fileId in batch -> 400 (prevents permanently stuck session)
+        LocalSendCore::FileEntry dupFile;
+        dupFile.id = okFile.id;
+        dupFile.fileName = "second.txt";
+        dupFile.fileType = "text/plain";
+        dupFile.size = 5;
+        const std::string dupReq = LocalSendCore::BuildPrepareUploadJson(sender, {okFile, dupFile});
+        CHECK(DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=1234", dupReq).status == 400);
+        CHECK(!server.HasActiveSession());
+
         // 7. Decline -> 403
         autoAccept.store(false);
         CHECK(DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=1234", okReq).status == 403);
