@@ -696,6 +696,30 @@ We love community contributions! To ensure high-quality updates, please follow t
       - ytmusic: Search for it on YouTube Music
       - youtube: Search for it on YouTube
       - copy: Copy "Artist - Title" to the clipboard
+  - LocalSendModule: false
+    $name: LocalSend (LAN file sharing)
+    $description: Send and receive files or text on your local network using the LocalSend v2.1 protocol. Disabled by default; enabling receiving listens on the local network port below.
+  - LocalSendAlias: ""
+    $name: LocalSend device name
+    $description: Name shown to nearby LocalSend devices. Leave empty to use your PC name.
+  - LocalSendPort: 53317
+    $name: LocalSend port
+    $description: TCP/UDP port for LocalSend (1024-65535, default 53317). Falls back to nearby ports if already in use.
+  - LocalSendEncryption: true
+    $name: LocalSend HTTPS encryption
+    $description: Encrypt LAN transfers with TLS using a locally generated self-signed certificate. Recommended.
+  - LocalSendReceiveEnabled: true
+    $name: LocalSend receive files
+    $description: Listen for incoming LocalSend transfers. Turn off for send-only mode (no listening port).
+  - LocalSendQuickSave: false
+    $name: LocalSend Quick Save
+    $description: Automatically accept incoming LocalSend transfers without asking (including silently while hidden or fullscreen).
+  - LocalSendSaveFolder: ""
+    $name: LocalSend save folder
+    $description: Folder for received files. Leave empty to use your Downloads folder.
+  - LocalSendPin: ""
+    $name: LocalSend PIN
+    $description: Optional PIN required from senders before they can send you files. Leave empty to disable. Never logged.
   $name: Modules & Features
 - Shortcuts:
   - HideShowHotkeyEnabled: false
@@ -749,6 +773,18 @@ We love community contributions! To ensure high-quality updates, please follow t
   - MicMuteKey: ""
     $name: Mute microphone hotkey key
     $description: Toggle the default microphone. Windows retains the change after exit. Enter A-Z or 0-9, or leave empty to disable.
+  - LocalSendModifiers: ctrl_alt
+    $name: LocalSend hotkey modifiers
+    $description: Modifier keys combined with the LocalSend key below.
+    $options:
+      - ctrl_alt: Ctrl + Alt
+      - ctrl_shift: Ctrl + Shift
+      - alt_shift: Alt + Shift
+      - win_alt: Win + Alt
+      - ctrl_alt_shift: Ctrl + Alt + Shift
+  - LocalSendKey: "L"
+    $name: LocalSend hotkey key
+    $description: 'Press-and-release toggle for the LocalSend drop zone. Enter A-Z, 0-9, Space, or F1-F12. Leave empty to disable the shortcut.'
   $name: Shortcuts & Hotkeys
 */
 // ==/WindhawkModSettings==
@@ -13122,6 +13158,7 @@ constexpr int ID_HIDE_SHOW_HOTKEY = 1;
 constexpr int ID_LOOKUP_HOTKEY = 2;
 constexpr int ID_SONGID_HOTKEY = 3;
 constexpr int ID_MIC_MUTE_HOTKEY = 4;
+constexpr int ID_LOCALSEND_HOTKEY = 5;
 constexpr float kRenderPadX = 28.0f;
 constexpr float kRenderPadY = 22.0f;
 constexpr UINT kClipboardImageThumbMaxDim = 160;  // longer-side cap for the clipboard image thumbnail
@@ -13770,6 +13807,18 @@ struct Settings {
     bool fileTrayPager = true;     // Modules.FileTrayNavigation: show the < 1/4 > pager
     bool fileTrayScroll = false;   // Modules.FileTrayNavigation: wheel scrolling + scrollbar
 
+    // ── LocalSend (LAN file sharing) ─────────────────────────────────────────
+    bool localSendModule = false;
+    std::wstring localSendAlias;
+    int localSendPort = LocalSendCore::kDefaultPort;
+    bool localSendEncryption = true;
+    bool localSendReceiveEnabled = true;
+    bool localSendQuickSave = false;
+    std::wstring localSendSaveFolder;
+    std::wstring localSendPin;  // never logged
+    UINT localSendModifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    UINT localSendVk = 'L';
+
 
     // ── Media auto-expand exclusions (#62) ───────────────────────────────────
     std::vector<std::wstring> mediaExpandBlocklist;
@@ -14403,6 +14452,28 @@ DropHitGeometry g_dropHit;
 namespace ClipLayout {
     constexpr float kTtl = 2.5f;
 }
+
+enum class LocalSendPhase {
+    Idle,
+    DropZone,
+    DevicePicker,
+    PinPrompt,
+    Preparing,
+    Uploading,
+    IncomingPrompt,
+    Receiving,
+};
+
+struct LocalSendSnapshot {
+    LocalSendPhase phase = LocalSendPhase::Idle;
+    std::vector<LocalSendCore::PeerInfo> peers;
+    int peerScroll = 0;
+    std::wstring payloadSummary, textPreview, activePeerAlias, activePeerType,
+        currentFileName, pinBuffer, pinError, errorMessage;
+    int fileCount = 0, currentFileIndex = 0;
+    uint64_t bytesTransferred = 0, bytesTotal = 0;
+    double speedBps = 0.0, expiresAt = 0.0;
+};
 
 struct SharedState {
     MediaSnapshot media;
@@ -16536,6 +16607,13 @@ UINT ParseHotkeyKeyName(std::wstring text, UINT fallback) {
     return fallback;
 }
 void ApplyMicMuteHotkey();  // likewise, defined with the mic mute
+void ApplyLocalSendHotkey();
+void ToggleLocalSendDropZone(HWND hwnd);
+void SyncLocalSendServices(const Settings& next);
+void StopLocalSendServices();
+std::wstring ResolveLocalSendAlias(const std::wstring& configured);
+std::wstring ResolveLocalSendSaveFolder(const std::wstring& configured);
+std::atomic<bool> g_localSendLifecycleReady{false};
 
 void LoadSettings() {
     Settings next;
@@ -16883,6 +16961,32 @@ void LoadSettings() {
         }
         g_fileTrayPagerOn.store(next.fileTrayPager, std::memory_order_relaxed);
         g_fileTrayWheelOn.store(next.fileTrayScroll, std::memory_order_relaxed);
+    }
+
+    // ── LocalSend (LAN file sharing) ─────────────────────────────────────────
+    {
+        auto trimSetting = [](std::wstring value, bool stripQuotes) {
+            const wchar_t* ws = stripQuotes ? L" \t\r\n\"" : L" \t\r\n";
+            const size_t first = value.find_first_not_of(ws);
+            if (first == std::wstring::npos) {
+                return std::wstring();
+            }
+            const size_t last = value.find_last_not_of(ws);
+            return value.substr(first, last - first + 1);
+        };
+        next.localSendModule = Wh_GetIntSetting(L"Modules.LocalSendModule") != 0;
+        next.localSendAlias = trimSetting(GetStringSettingCopy(L"Modules.LocalSendAlias"), false);
+        const int rawPort = Wh_GetIntSetting(L"Modules.LocalSendPort");
+        next.localSendPort = (rawPort >= 1024 && rawPort <= 65535)
+                                 ? rawPort
+                                 : static_cast<int>(LocalSendCore::kDefaultPort);
+        next.localSendEncryption = Wh_GetIntSetting(L"Modules.LocalSendEncryption") != 0;
+        next.localSendReceiveEnabled = Wh_GetIntSetting(L"Modules.LocalSendReceiveEnabled") != 0;
+        next.localSendQuickSave = Wh_GetIntSetting(L"Modules.LocalSendQuickSave") != 0;
+        next.localSendSaveFolder = trimSetting(GetStringSettingCopy(L"Modules.LocalSendSaveFolder"), true);
+        next.localSendPin = trimSetting(GetStringSettingCopy(L"Modules.LocalSendPin"), false);
+        next.localSendModifiers = ParseHotkeyModifiers(GetStringSettingCopy(L"Shortcuts.LocalSendModifiers"));
+        next.localSendVk = ParseHotkeyKeyName(GetStringSettingCopy(L"Shortcuts.LocalSendKey"), 0);
     }
 
 
@@ -17264,6 +17368,7 @@ void LoadSettings() {
     bool backdropChanged = false;
     bool capsLockChanged = false;
     bool clipTabOff = false;
+    bool localSendServiceChanged = false;
     {
         std::lock_guard lock(g_settingsMutex);
         cityChanged = next.weatherCity != g_settings.weatherCity || next.weather != g_settings.weather ||
@@ -17281,7 +17386,19 @@ void LoadSettings() {
             next.songIdModifiers != g_settings.songIdModifiers ||
             next.songIdVk != g_settings.songIdVk ||
             next.micMuteModifiers != g_settings.micMuteModifiers ||
-            next.micMuteVk != g_settings.micMuteVk;
+            next.micMuteVk != g_settings.micMuteVk ||
+            next.localSendModule != g_settings.localSendModule ||
+            next.localSendModifiers != g_settings.localSendModifiers ||
+            next.localSendVk != g_settings.localSendVk;
+        localSendServiceChanged =
+            next.localSendModule != g_settings.localSendModule ||
+            next.localSendAlias != g_settings.localSendAlias ||
+            next.localSendPort != g_settings.localSendPort ||
+            next.localSendEncryption != g_settings.localSendEncryption ||
+            next.localSendReceiveEnabled != g_settings.localSendReceiveEnabled ||
+            next.localSendQuickSave != g_settings.localSendQuickSave ||
+            next.localSendSaveFolder != g_settings.localSendSaveFolder ||
+            next.localSendPin != g_settings.localSendPin;
         backdropChanged =
             next.backdropMaterial != g_settings.backdropMaterial ||
             std::fabs(next.backdropTint - g_settings.backdropTint) > 0.001f ||
@@ -17333,6 +17450,11 @@ void LoadSettings() {
     // live afterwards so switching blur/acrylic needs no mod restart.
     if (backdropChanged && g_hwnd) {
         PostMessageW(g_hwnd, WM_APP_APPLY_BACKDROP, 0, 0);
+    }
+    // Never hold g_settingsMutex across blocking LocalSend service transitions.
+    // Re-read the latest committed settings so concurrent updates converge cleanly.
+    if (localSendServiceChanged && g_localSendLifecycleReady.load(std::memory_order_acquire)) {
+        SyncLocalSendServices(GetSettingsCopy());
     }
 }
 
@@ -17787,6 +17909,7 @@ void ApplyHideShowHotkey() {
     ApplyLookupHotkey();
     ApplySongIdHotkey();
     ApplyMicMuteHotkey();
+    ApplyLocalSendHotkey();
     if (!g_hwnd) {
         return;
     }
@@ -27900,6 +28023,482 @@ void ApplyMicMuteHotkey() {
     }
 }
 
+// ── LocalSend runtime, hotkey, and service lifecycle ─────────────────────────
+struct LocalSendRuntime {
+    // Lifecycle lock serializes start/stop/restart transitions. Never acquire
+    // lifecycleMu from any ServerCallbacks, SendCallbacks, getSelfInfo, or UI
+    // thread path that already holds g_stateMutex.
+    std::mutex lifecycleMu;
+    bool wsaInitialized = false;
+    bool certInitialized = false;
+    bool certEncryption = true;
+    bool serverRunning = false;
+    bool serverEncryption = true;
+    int serverPreferredPort = 0;
+    bool discoveryRunning = false;
+    int discoveryPreferredPort = 0;
+    bool discoveryReceiveEnabled = false;
+
+    // Leaf mutex guarding the live fingerprint and protocol published to getSelfInfo.
+    std::mutex selfInfoMu;
+    std::string selfFingerprint;
+    bool selfEncryption = true;
+
+    // Guarded by g_stateMutex (Task 6 will expose snapshot inside SharedState).
+    LocalSendSnapshot snapshot;
+    std::string activeIncomingSessionId;
+
+    // Declaration order ensures reverse destruction tears down sendClient,
+    // discovery, and server (joining all threads / SchannelSession instances)
+    // before cert deletes its key container.
+    LocalSendCore::CertIdentity cert;
+    LocalSendCore::HttpServer server;
+    LocalSendCore::DiscoveryService discovery;
+    std::unique_ptr<LocalSendCore::SendClient> sendClient;
+};
+
+LocalSendRuntime g_localSend;
+bool g_localSendHotkeyRegistered = false;  // render thread only
+
+std::wstring ResolveLocalSendAlias(const std::wstring& configured) {
+    if (!configured.empty()) {
+        return configured;
+    }
+    wchar_t computerName[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD len = ARRAYSIZE(computerName);
+    if (GetComputerNameW(computerName, &len) && len > 0) {
+        return std::wstring(computerName, len);
+    }
+    return L"Windows PC";
+}
+
+std::wstring ResolveLocalSendSaveFolder(const std::wstring& configured) {
+    if (!configured.empty()) {
+        return configured;
+    }
+    PWSTR downloads = nullptr;
+    std::wstring folder;
+    // TrafficCollect::kFolderDownloads matches FOLDERID_Downloads without requiring uuid linkage.
+    if (SUCCEEDED(SHGetKnownFolderPath(TrafficCollect::kFolderDownloads, 0, nullptr, &downloads)) && downloads) {
+        folder = downloads;
+    }
+    if (downloads) {
+        CoTaskMemFree(downloads);
+    }
+    return folder;
+}
+
+std::wstring GetLocalSendStorageDir() {
+    wchar_t base[MAX_PATH] = {};
+    if (!Wh_GetModStoragePath(base, ARRAYSIZE(base)) || !base[0]) {
+        return std::wstring();
+    }
+    std::wstring dir(base);
+    while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) {
+        dir.pop_back();
+    }
+    dir += L"\\localsend";
+    return dir;
+}
+
+std::wstring LocalSendHotkeyLabel(UINT modifiers, UINT vk) {
+    std::wstring s;
+    if (modifiers & MOD_WIN) s += L"Win+";
+    if (modifiers & MOD_CONTROL) s += L"Ctrl+";
+    if (modifiers & MOD_ALT) s += L"Alt+";
+    if (modifiers & MOD_SHIFT) s += L"Shift+";
+    if (vk == VK_SPACE) {
+        s += L"Space";
+    } else if (vk >= VK_F1 && vk <= VK_F12) {
+        s += L"F" + std::to_wstring((vk - VK_F1) + 1);
+    } else {
+        s += static_cast<wchar_t>(vk);
+    }
+    return s;
+}
+
+LocalSendCore::PeerInfo BuildLocalSendSelfInfo() {
+    const Settings settings = GetSettingsCopy();
+    LocalSendCore::PeerInfo self;
+    self.alias = LocalSendCore::ToUtf8(ResolveLocalSendAlias(settings.localSendAlias));
+    self.model = "Windows";
+    self.deviceType = "desktop";
+    {
+        std::lock_guard lock(g_localSend.selfInfoMu);
+        self.protocol = g_localSend.selfEncryption ? "https" : "http";
+        self.fingerprint = g_localSend.selfFingerprint;
+    }
+    const uint16_t boundPort = g_localSend.server.BoundPort();
+    self.port = boundPort ? boundPort : static_cast<uint16_t>(settings.localSendPort);
+    self.download = false;
+    return self;
+}
+
+LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
+    LocalSendCore::ServerCallbacks cb;
+    cb.onPeerRegistered = [](const LocalSendCore::PeerInfo& peer) {
+        g_localSend.discovery.RecordPeer(peer);
+    };
+    cb.isBusyOrBlockedForPrompt = []() {
+        return g_manuallyHidden.load() || g_isFullscreen.load(std::memory_order_relaxed);
+    };
+    cb.isSessionBusy = []() {
+        std::lock_guard lock(g_stateMutex);
+        return g_localSend.snapshot.phase != LocalSendPhase::Idle;
+    };
+    cb.onIncomingPrompt = [](const std::string& sessionId,
+                             const LocalSendCore::PeerInfo& sender,
+                             const std::vector<LocalSendCore::FileEntry>& files) {
+        uint64_t totalBytes = 0;
+        for (const auto& f : files) {
+            totalBytes += f.size;
+        }
+        {
+            std::lock_guard lock(g_stateMutex);
+            g_localSend.activeIncomingSessionId = sessionId;
+            LocalSendSnapshot snap;
+            snap.phase = LocalSendPhase::IncomingPrompt;
+            snap.activePeerAlias = SharedJson::FromUtf8(sender.alias);
+            snap.activePeerType = SharedJson::FromUtf8(sender.deviceType);
+            snap.fileCount = static_cast<int>(files.size());
+            snap.payloadSummary = LocalSendCore::FormatTransferSummary(files);
+            if (files.size() == 1 && !files[0].preview.empty()) {
+                snap.textPreview = SharedJson::FromUtf8(files[0].preview);
+            }
+            snap.bytesTotal = totalBytes;
+            snap.expiresAt = NowSeconds() + 60.0;
+            g_localSend.snapshot = std::move(snap);
+        }
+        g_clickExpanded = true;
+        g_layoutDirty = true;
+        TriggerNudge();
+    };
+    cb.onReceiveProgress = [](const std::string& sessionId,
+                              const LocalSendCore::PeerInfo& sender,
+                              const std::wstring& fileName,
+                              int fileIndex,
+                              int fileCount,
+                              uint64_t done,
+                              uint64_t total,
+                              double speedBps) {
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (!g_localSend.activeIncomingSessionId.empty() &&
+                g_localSend.activeIncomingSessionId != sessionId) {
+                return;
+            }
+            g_localSend.activeIncomingSessionId = sessionId;
+            auto& snap = g_localSend.snapshot;
+            snap.phase = LocalSendPhase::Receiving;
+            snap.activePeerAlias = SharedJson::FromUtf8(sender.alias);
+            snap.activePeerType = SharedJson::FromUtf8(sender.deviceType);
+            snap.currentFileName = fileName;
+            snap.currentFileIndex = fileIndex;
+            snap.fileCount = fileCount;
+            snap.bytesTransferred = done;
+            snap.bytesTotal = total;
+            snap.speedBps = speedBps;
+            snap.expiresAt = 0.0;
+        }
+        g_layoutDirty = true;
+        TriggerNudge();
+    };
+    cb.onReceiveComplete = [](const std::string& sessionId,
+                              const LocalSendCore::PeerInfo&,
+                              const std::vector<std::wstring>& savedPaths,
+                              const std::wstring& textPayload) {
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (!g_localSend.activeIncomingSessionId.empty() &&
+                g_localSend.activeIncomingSessionId != sessionId) {
+                return;
+            }
+            g_localSend.activeIncomingSessionId.clear();
+            g_localSend.snapshot = LocalSendSnapshot{};
+        }
+        g_layoutDirty = true;
+        TriggerNudge();
+        // Never log textPayload contents or PIN values.
+        Wh_Log(L"LocalSend: receive complete (%zu file(s), text=%d).",
+               savedPaths.size(), textPayload.empty() ? 0 : 1);
+    };
+    cb.onReceiveFailed = [](const std::string& sessionId, const std::wstring& reason) {
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (!g_localSend.activeIncomingSessionId.empty() &&
+                g_localSend.activeIncomingSessionId != sessionId) {
+                return;
+            }
+            g_localSend.activeIncomingSessionId.clear();
+            g_localSend.snapshot = LocalSendSnapshot{};
+        }
+        g_layoutDirty = true;
+        TriggerNudge();
+        Wh_Log(L"LocalSend: receive failed: %s", reason.c_str());
+    };
+    return cb;
+}
+
+void ResetLocalSendSnapshotIfActive() {
+    bool changed = false;
+    {
+        std::lock_guard lock(g_stateMutex);
+        if (g_localSend.snapshot.phase != LocalSendPhase::Idle ||
+            !g_localSend.activeIncomingSessionId.empty()) {
+            g_localSend.activeIncomingSessionId.clear();
+            g_localSend.snapshot = LocalSendSnapshot{};
+            changed = true;
+        }
+    }
+    if (changed) {
+        g_layoutDirty = true;
+        TriggerNudge();
+    }
+}
+
+void StopLocalSendServicesLocked() {
+    // Teardown order is critical: stop SendClient, DiscoveryService, and HttpServer
+    // (joining all worker threads and closing all SchannelSession instances) before
+    // CertIdentity::Shutdown() deletes the key container and before WSACleanup().
+    g_localSend.sendClient.reset();
+    if (g_localSend.discoveryRunning) {
+        g_localSend.discovery.Stop();
+        g_localSend.discoveryRunning = false;
+        g_localSend.discoveryPreferredPort = 0;
+        g_localSend.discoveryReceiveEnabled = false;
+    }
+    if (g_localSend.serverRunning) {
+        g_localSend.server.Stop();
+        g_localSend.serverRunning = false;
+        g_localSend.serverEncryption = false;
+        g_localSend.serverPreferredPort = 0;
+    }
+    if (g_localSend.certInitialized) {
+        g_localSend.cert.Shutdown();
+        g_localSend.certInitialized = false;
+        g_localSend.certEncryption = true;
+    }
+    {
+        std::lock_guard lock(g_localSend.selfInfoMu);
+        g_localSend.selfFingerprint.clear();
+        g_localSend.selfEncryption = true;
+    }
+    if (g_localSend.wsaInitialized) {
+        WSACleanup();
+        g_localSend.wsaInitialized = false;
+    }
+}
+
+void StopLocalSendServices() {
+    g_localSendLifecycleReady.store(false, std::memory_order_release);
+    {
+        std::lock_guard lock(g_localSend.lifecycleMu);
+        StopLocalSendServicesLocked();
+    }
+    ResetLocalSendSnapshotIfActive();
+}
+
+void SyncLocalSendServices(const Settings& next) {
+    bool shouldResetSnapshot = false;
+    {
+        std::lock_guard lock(g_localSend.lifecycleMu);
+        if (!g_localSendLifecycleReady.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (!next.localSendModule) {
+            StopLocalSendServicesLocked();
+            shouldResetSnapshot = true;
+        } else {
+            if (!g_localSend.wsaInitialized) {
+                WSADATA wsa{};
+                if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+                    Wh_Log(L"LocalSend: WSAStartup failed.");
+                    return;
+                }
+                g_localSend.wsaInitialized = true;
+            }
+
+            if (!g_localSend.sendClient) {
+                g_localSend.sendClient = std::make_unique<LocalSendCore::SendClient>();
+            }
+
+            const bool needCertInit =
+                !g_localSend.certInitialized ||
+                (g_localSend.certEncryption != next.localSendEncryption);
+            const bool wantServer = next.localSendReceiveEnabled;
+            const bool needServerRestart =
+                wantServer && (!g_localSend.serverRunning || needCertInit ||
+                               g_localSend.serverEncryption != next.localSendEncryption ||
+                               g_localSend.serverPreferredPort != next.localSendPort);
+
+            // Always stop HttpServer before tearing down or reinitializing CertIdentity.
+            if (g_localSend.serverRunning && (!wantServer || needServerRestart || needCertInit)) {
+                g_localSend.server.Stop();
+                g_localSend.serverRunning = false;
+                g_localSend.serverEncryption = false;
+                g_localSend.serverPreferredPort = 0;
+            }
+
+            if (needCertInit) {
+                const std::wstring storageDir = GetLocalSendStorageDir();
+                bool ok = false;
+                if (!storageDir.empty()) {
+                    LocalSendCore::detail::EnsureDirExists(storageDir);
+                    ok = g_localSend.cert.Initialize(storageDir, next.localSendEncryption);
+                    if (!ok) {
+                        Wh_Log(L"LocalSend: failed to initialize certificate/identity.");
+                    }
+                } else {
+                    Wh_Log(L"LocalSend: mod storage path unavailable.");
+                }
+                g_localSend.certInitialized = ok;
+                g_localSend.certEncryption = next.localSendEncryption;
+                {
+                    std::lock_guard selfLock(g_localSend.selfInfoMu);
+                    g_localSend.selfFingerprint = ok ? g_localSend.cert.Fingerprint() : std::string();
+                    g_localSend.selfEncryption = next.localSendEncryption;
+                }
+                if (!ok) {
+                    if (g_localSend.discoveryRunning) {
+                        g_localSend.discovery.Stop();
+                        g_localSend.discoveryRunning = false;
+                        g_localSend.discoveryPreferredPort = 0;
+                        g_localSend.discoveryReceiveEnabled = false;
+                    }
+                    return;
+                }
+            }
+
+            if (wantServer) {
+                LocalSendCore::ServerConfig cfg;
+                cfg.preferredPort = static_cast<uint16_t>(next.localSendPort);
+                cfg.encryption = next.localSendEncryption;
+                cfg.quickSave = next.localSendQuickSave;
+                cfg.pin = LocalSendCore::ToUtf8(next.localSendPin);  // never logged
+                cfg.saveFolder = ResolveLocalSendSaveFolder(next.localSendSaveFolder);
+                cfg.cert = next.localSendEncryption ? g_localSend.cert.CertContext() : nullptr;
+                cfg.getSelfInfo = BuildLocalSendSelfInfo;
+
+                if (needServerRestart) {
+                    if (g_localSend.server.Start(cfg, MakeLocalSendServerCallbacks())) {
+                        g_localSend.serverRunning = true;
+                        g_localSend.serverEncryption = next.localSendEncryption;
+                        g_localSend.serverPreferredPort = next.localSendPort;
+                        Wh_Log(L"LocalSend: server listening on port %u (%s).",
+                               static_cast<unsigned>(g_localSend.server.BoundPort()),
+                               next.localSendEncryption ? L"HTTPS" : L"HTTP");
+                    } else {
+                        g_localSend.serverRunning = false;
+                        g_localSend.serverEncryption = false;
+                        g_localSend.serverPreferredPort = 0;
+                        Wh_Log(L"LocalSend: failed to start server on port %d.", next.localSendPort);
+                    }
+                } else {
+                    g_localSend.server.UpdateConfig(cfg);
+                }
+            }
+
+            LocalSendCore::DiscoveryConfig dcfg;
+            dcfg.getSelfInfo = BuildLocalSendSelfInfo;
+            dcfg.receiveEnabled = next.localSendReceiveEnabled;
+            dcfg.preferredPort = static_cast<uint16_t>(next.localSendPort);
+
+            if (!g_localSend.discoveryRunning ||
+                g_localSend.discoveryPreferredPort != next.localSendPort) {
+                if (g_localSend.discoveryRunning) {
+                    g_localSend.discovery.Stop();
+                    g_localSend.discoveryRunning = false;
+                }
+                if (g_localSend.discovery.Start(dcfg)) {
+                    g_localSend.discoveryRunning = true;
+                    g_localSend.discoveryPreferredPort = next.localSendPort;
+                    g_localSend.discoveryReceiveEnabled = next.localSendReceiveEnabled;
+                } else {
+                    g_localSend.discoveryRunning = false;
+                    g_localSend.discoveryPreferredPort = 0;
+                    g_localSend.discoveryReceiveEnabled = false;
+                    Wh_Log(L"LocalSend: failed to start discovery service.");
+                }
+            } else {
+                const bool receiveJustEnabled =
+                    next.localSendReceiveEnabled && !g_localSend.discoveryReceiveEnabled;
+                g_localSend.discovery.UpdateConfig(dcfg);
+                g_localSend.discoveryReceiveEnabled = next.localSendReceiveEnabled;
+                if (receiveJustEnabled || (needCertInit && next.localSendReceiveEnabled)) {
+                    g_localSend.discovery.AnnounceNow();
+                }
+            }
+        }
+    }
+    if (shouldResetSnapshot) {
+        ResetLocalSendSnapshotIfActive();
+    }
+}
+
+void ApplyLocalSendHotkey() {
+    HWND hwnd = g_hwnd;
+    if (!hwnd) {
+        return;
+    }
+    if (g_localSendHotkeyRegistered) {
+        UnregisterHotKey(hwnd, ID_LOCALSEND_HOTKEY);
+        g_localSendHotkeyRegistered = false;
+    }
+    const Settings settings = GetSettingsCopy();
+    if (!settings.localSendModule || settings.localSendVk == 0) {
+        return;
+    }
+    if (RegisterHotKey(hwnd, ID_LOCALSEND_HOTKEY, settings.localSendModifiers, settings.localSendVk)) {
+        g_localSendHotkeyRegistered = true;
+    } else {
+        Wh_Log(L"Failed to register LocalSend hotkey (error %lu).", GetLastError());
+    }
+}
+
+void ToggleLocalSendDropZone(HWND hwnd) {
+    (void)hwnd;
+    const Settings settings = GetSettingsCopy();
+    if (!settings.localSendModule || g_manuallyHidden.load()) {
+        return;
+    }
+
+    bool triggerAnnounce = false;
+    bool shouldExpand = false;
+    bool stateChanged = false;
+    std::vector<LocalSendCore::PeerInfo> peers = g_localSend.discovery.Peers();
+    {
+        std::lock_guard lock(g_stateMutex);
+        auto& snap = g_localSend.snapshot;
+        if (snap.phase == LocalSendPhase::DropZone) {
+            snap.phase = LocalSendPhase::Idle;
+            snap.expiresAt = 0.0;
+            snap.peers.clear();
+            stateChanged = true;
+        } else if (snap.phase == LocalSendPhase::Idle) {
+            snap = LocalSendSnapshot{};
+            snap.phase = LocalSendPhase::DropZone;
+            snap.expiresAt = NowSeconds() + 60.0;
+            snap.peers = std::move(peers);
+            triggerAnnounce = true;
+            shouldExpand = true;
+            stateChanged = true;
+        } else {
+            // Keep active transfers/prompts intact; expand to keep them visible.
+            shouldExpand = true;
+        }
+    }
+    if (triggerAnnounce) {
+        g_localSend.discovery.AnnounceNow();
+    }
+    if (shouldExpand) {
+        g_clickExpanded = true;
+    }
+    if (stateChanged || shouldExpand) {
+        g_layoutDirty = true;
+        TriggerNudge();
+    }
+}
+
 // "Ctrl+Alt+M" for a menu label.
 std::wstring HotkeyLabel(UINT modifiers, UINT vk) {
     std::wstring s;
@@ -28330,6 +28929,7 @@ ClockReaction g_clockReaction;
 // Lyrics sync submenu: +0 header (disabled), +1..+3 earlier 10/50/250, +4..+6 later 10/50/250, +7 reset.
 static constexpr UINT kLyricsSyncMenuIdBase = 60;
 static constexpr UINT kLyricsAttributionMenuId = 45;  // open provider attribution link
+static constexpr UINT kLocalSendMenuId = 46;          // toggle LocalSend drop zone
 
 // Identified song submenu: +0 Shazam, +1 Spotify, +2 YouTube Music, +3 YouTube, +4 copy.
 static constexpr UINT kSongIdMenuIdBase = 80;
@@ -28509,6 +29109,14 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
         AppendMenuW(trayMenu, MF_STRING | (trayCount == 0 ? (MF_GRAYED | MF_DISABLED) : 0), 41,
                     clearLabel.c_str());
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(trayMenu), Loc(L"File Tray"));
+    }
+    if (CurrentSettings()->localSendModule) {
+        const Settings hk = GetSettingsCopy();
+        std::wstring label = L"Send via LocalSend";
+        if (hk.localSendVk) {
+            label += L"\t" + LocalSendHotkeyLabel(hk.localSendModifiers, hk.localSendVk);
+        }
+        AppendMenuW(menu, MF_STRING, kLocalSendMenuId, label.c_str());
     }
     AppendMenuW(menu, MF_STRING, 2, g_pinnedExpanded.load() ? L"Unpin expanded" : L"Pin expanded");
     {
@@ -28913,6 +29521,9 @@ void ShowContextMenu(HWND hwnd, POINT screenPoint) {
             break;
         case 42:
             PasteIntoFileTray(hwnd);
+            break;
+        case kLocalSendMenuId:
+            ToggleLocalSendDropZone(hwnd);
             break;
         case 76:
             ToggleMicMute();
@@ -41950,6 +42561,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_DESTROY:
+            if (g_localSendHotkeyRegistered) {
+                UnregisterHotKey(hwnd, ID_LOCALSEND_HOTKEY);
+                g_localSendHotkeyRegistered = false;
+            }
             RevokeDragDrop(hwnd);
             if (g_oleInitialized) {
                 OleUninitialize();
@@ -42987,6 +43602,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             if (wParam == ID_MIC_MUTE_HOTKEY) {
                 if (!g_manuallyHidden.load()) ToggleMicMute();
+                return 0;
+            }
+            if (wParam == ID_LOCALSEND_HOTKEY) {
+                ToggleLocalSendDropZone(hwnd);
                 return 0;
             }
             if (wParam == ID_HIDE_SHOW_HOTKEY) {
@@ -44946,6 +45565,8 @@ bool StartThreads() {
     g_notificationThread = CreateThread(nullptr, 0, NotificationThreadProc, nullptr, 0, nullptr);
     g_bluetoothThread = CreateThread(nullptr, 0, BluetoothThreadProc, nullptr, 0, nullptr);
     SubscribeDndNotification();
+    g_localSendLifecycleReady.store(true, std::memory_order_release);
+    SyncLocalSendServices(GetSettingsCopy());
 
     return true;
 }
@@ -44962,6 +45583,7 @@ void StopThreads() {
         SetEvent(g_stopEvent);
     }
     g_running = false;
+    StopLocalSendServices();
     WaitClipCopyThread();    // a received image being prepared for the clipboard
 
     HANDLE handles[] = {g_renderThread, g_mediaThread, g_audioThread, g_weatherThread, g_lyricsThread, g_trafficThread, g_notificationThread, g_keyboardThread, g_mouseThread, g_bluetoothThread};
