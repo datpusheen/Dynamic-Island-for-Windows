@@ -2475,7 +2475,13 @@ inline bool GenerateSelfSignedPfxAndStore(HCERTSTORE* outStore,
     } while (false);
 
     for (BYTE* p : extAllocs) LocalFree(p);
-    if (createdCert) CertFreeCertificateContext(createdCert);
+    if (createdCert) {
+        if (!ok && keyCreated && !storedCert) {
+            DeleteCertKeyContainer(createdCert);
+            keyCreated = false;
+        }
+        CertFreeCertificateContext(createdCert);
+    }
     if (storedCert) {
         DeleteCertKeyContainer(storedCert);
         CertFreeCertificateContext(storedCert);
