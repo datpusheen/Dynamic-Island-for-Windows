@@ -4507,6 +4507,1443 @@ class HttpServer {
     std::shared_ptr<ActiveSession> activeSession_;
 };
 
+namespace detail {
+
+inline std::string UrlEncode(std::string_view s) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                                c == '.' || c == '~';
+        if (unreserved) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+inline bool ParseIpv4String(std::string_view s, in_addr* out) {
+    if (!out || s.empty()) return false;
+    uint32_t octets[4] = {};
+    int part = 0;
+    size_t pos = 0;
+    while (part < 4) {
+        if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return false;
+        uint32_t val = 0;
+        size_t digits = 0;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+            if (++digits > 3) return false;
+            val = val * 10u + static_cast<uint32_t>(s[pos] - '0');
+            ++pos;
+        }
+        if (val > 255u) return false;
+        octets[part++] = val;
+        if (part < 4) {
+            if (pos >= s.size() || s[pos] != '.') return false;
+            ++pos;
+        }
+    }
+    if (pos != s.size()) return false;
+    const uint32_t hostOrder =
+        (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3];
+    out->s_addr = htonl(hostOrder);
+    return true;
+}
+
+inline std::string FormatIpv4Addr(const in_addr& addr) {
+    sockaddr_in sa{};
+    sa.sin_addr = addr;
+    return FormatPeerIpv4(sa);
+}
+
+struct Ipv4AdapterInfo {
+    in_addr addr{};
+    uint8_t prefixLen = 0;
+    ULONG ifIndex = 0;
+    bool hasGateway = false;
+    bool isLinkLocal = false;
+    bool isPrivate = false;
+};
+
+inline std::vector<Ipv4AdapterInfo> EnumerateActiveIpv4Adapters() {
+    std::vector<Ipv4AdapterInfo> result;
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                        GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+    ULONG bufSize = 16 * 1024;
+    std::vector<uint8_t> buf;
+    ULONG ret = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 4 && ret == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buf.resize(bufSize);
+        ret = GetAdaptersAddresses(AF_INET, flags, nullptr,
+                                   reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()),
+                                   &bufSize);
+    }
+    if (ret != NO_ERROR) return result;
+
+    for (auto* adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
+         adapter != nullptr;
+         adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp) continue;
+        if (adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        const bool hasGw = (adapter->FirstGatewayAddress != nullptr);
+        for (auto* ua = adapter->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) {
+                continue;
+            }
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(ua->Address.lpSockaddr);
+            const uint32_t h = ntohl(sin->sin_addr.s_addr);
+            if (h == 0 || (h >> 24) == 127u) continue;
+            Ipv4AdapterInfo info;
+            info.addr = sin->sin_addr;
+            info.prefixLen = ua->OnLinkPrefixLength;
+            info.ifIndex = adapter->IfIndex;
+            info.hasGateway = hasGw;
+            info.isLinkLocal = ((h >> 16) == ((169u << 8) | 254u));
+            const uint32_t b0 = (h >> 24) & 0xFFu;
+            const uint32_t b1 = (h >> 16) & 0xFFu;
+            info.isPrivate = (b0 == 10u) ||
+                             (b0 == 172u && b1 >= 16u && b1 <= 31u) ||
+                             (b0 == 192u && b1 == 168u);
+            result.push_back(info);
+        }
+    }
+    return result;
+}
+
+inline std::optional<Ipv4AdapterInfo> SelectPrimaryIpv4Adapter(
+    const std::vector<Ipv4AdapterInfo>& adapters) {
+    for (const auto& a : adapters) {
+        if (a.hasGateway && !a.isLinkLocal && a.isPrivate) return a;
+    }
+    for (const auto& a : adapters) {
+        if (a.hasGateway && !a.isLinkLocal) return a;
+    }
+    for (const auto& a : adapters) {
+        if (!a.isLinkLocal && a.isPrivate) return a;
+    }
+    for (const auto& a : adapters) {
+        if (!a.isLinkLocal) return a;
+    }
+    return std::nullopt;
+}
+
+struct MulticastJoinStats {
+    size_t attempted = 0;
+    size_t succeeded = 0;
+    size_t failed = 0;
+};
+
+inline MulticastJoinStats JoinMulticastOnAdapters(SOCKET sock,
+                                                  const std::vector<in_addr>& addrs,
+                                                  const char* groupIp) {
+    MulticastJoinStats stats;
+    in_addr group{};
+    if (sock == INVALID_SOCKET || !groupIp || !ParseIpv4String(groupIp, &group)) {
+        return stats;
+    }
+    struct IpMreq {
+        in_addr imr_multiaddr;
+        in_addr imr_interface;
+    };
+    static_assert(sizeof(IpMreq) == 8, "Unexpected IP_ADD_MEMBERSHIP struct size");
+    for (const in_addr& ifAddr : addrs) {
+        ++stats.attempted;
+        IpMreq mreq{};
+        mreq.imr_multiaddr = group;
+        mreq.imr_interface = ifAddr;
+        if (setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                       reinterpret_cast<const char*>(&mreq), sizeof(mreq)) == 0) {
+            ++stats.succeeded;
+        } else {
+            ++stats.failed;
+        }
+    }
+    return stats;
+}
+
+struct WinHttpPinContext {
+    std::string expectedFingerprint;
+    std::atomic<bool> checked{false};
+    std::atomic<bool> ok{false};
+};
+
+inline void CALLBACK WinHttpPinCallback(HINTERNET hInternet,
+                                        DWORD_PTR dwContext,
+                                        DWORD dwInternetStatus,
+                                        LPVOID,
+                                        DWORD) {
+    if (dwInternetStatus != WINHTTP_CALLBACK_STATUS_SENDING_REQUEST || dwContext == 0) {
+        return;
+    }
+    auto* ctx = reinterpret_cast<WinHttpPinContext*>(dwContext);
+    if (ctx->expectedFingerprint.empty()) return;
+    const bool matched = VerifyWinHttpServerCertFingerprint(hInternet, ctx->expectedFingerprint);
+    ctx->ok.store(matched, std::memory_order_release);
+    ctx->checked.store(true, std::memory_order_release);
+}
+
+inline void ConfigureWinHttpRequestSecurity(HINTERNET hRequest,
+                                            bool useHttps,
+                                            WinHttpPinContext* pinCtx) {
+    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY,
+                     &redirectPolicy, sizeof(redirectPolicy));
+    if (!useHttps) return;
+
+    DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                     SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                     SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
+
+    if (pinCtx && !pinCtx->expectedFingerprint.empty()) {
+        DWORD_PTR ctxVal = reinterpret_cast<DWORD_PTR>(pinCtx);
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_CONTEXT_VALUE, &ctxVal, sizeof(ctxVal));
+        WinHttpSetStatusCallback(hRequest, &WinHttpPinCallback,
+                                 WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
+    }
+}
+
+inline bool CheckWinHttpPinResult(HINTERNET hRequest, const WinHttpPinContext& pinCtx) {
+    if (pinCtx.checked.load(std::memory_order_acquire)) {
+        return pinCtx.ok.load(std::memory_order_acquire);
+    }
+    return VerifyWinHttpServerCertFingerprint(hRequest, pinCtx.expectedFingerprint);
+}
+
+inline bool WinHttpWriteAllExact(HINTERNET hRequest,
+                                 const uint8_t* data,
+                                 size_t len,
+                                 const std::atomic<bool>* cancelFlag = nullptr) {
+    size_t offset = 0;
+    while (offset < len) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, kStreamChunkBytes));
+        DWORD written = 0;
+        if (!WinHttpWriteData(hRequest, data + offset, chunk, &written) || written == 0) {
+            return false;
+        }
+        offset += written;
+    }
+    return true;
+}
+
+inline DWORD WinHttpReadStatusCode(HINTERNET hRequest) {
+    DWORD status = 0;
+    DWORD statusSz = sizeof(status);
+    if (!WinHttpQueryHeaders(hRequest,
+                             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX,
+                             &status, &statusSz, WINHTTP_NO_HEADER_INDEX)) {
+        return 0;
+    }
+    return status;
+}
+
+inline bool WinHttpReadBodyLimited(HINTERNET hRequest,
+                                   size_t maxBytes,
+                                   std::string* out,
+                                   const std::atomic<bool>* cancelFlag = nullptr) {
+    if (!out) return false;
+    out->clear();
+    uint8_t buf[8192];
+    for (;;) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+        DWORD got = 0;
+        if (!WinHttpReadData(hRequest, buf, sizeof(buf), &got)) return false;
+        if (got == 0) return true;
+        if (out->size() + got > maxBytes) return false;
+        out->append(reinterpret_cast<const char*>(buf), got);
+    }
+}
+
+enum class RegisterResult {
+    Ok,
+    ConnectFailed,
+    CertMismatch,
+    Failed,
+};
+
+inline RegisterResult PostRegisterRequest(HINTERNET hSession,
+                                          const std::string& ip,
+                                          uint16_t port,
+                                          bool useHttps,
+                                          const std::string& expectedFingerprint,
+                                          const std::string& bodyJson,
+                                          DWORD connectTimeoutMs,
+                                          DWORD ioTimeoutMs,
+                                          PeerInfo* outPeer,
+                                          const std::atomic<bool>* cancelFlag = nullptr) {
+    if (!hSession || ip.empty() || port == 0) return RegisterResult::Failed;
+    if (useHttps && !expectedFingerprint.empty() && !IsHexOfLength(expectedFingerprint, 64)) {
+        return RegisterResult::CertMismatch;
+    }
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        return RegisterResult::Failed;
+    }
+
+    const std::wstring wideHost = SharedJson::FromUtf8(ip);
+    HINTERNET hConnect = WinHttpConnect(hSession, wideHost.c_str(), port, 0);
+    if (!hConnect) return RegisterResult::Failed;
+
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", L"/api/localsend/v2/register",
+                                            nullptr, WINHTTP_NO_REFERER,
+                                            WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                            useHttps ? WINHTTP_FLAG_SECURE : 0);
+    if (!hRequest) {
+        WinHttpCloseHandle(hConnect);
+        return RegisterResult::Failed;
+    }
+
+    WinHttpSetTimeouts(hRequest,
+                       static_cast<int>(connectTimeoutMs),
+                       static_cast<int>(connectTimeoutMs),
+                       static_cast<int>(ioTimeoutMs),
+                       static_cast<int>(ioTimeoutMs));
+
+    WinHttpPinContext pinCtx;
+    pinCtx.expectedFingerprint = expectedFingerprint;
+    const bool hasPin = useHttps && !expectedFingerprint.empty();
+    ConfigureWinHttpRequestSecurity(hRequest, useHttps, hasPin ? &pinCtx : nullptr);
+
+    RegisterResult res = RegisterResult::Failed;
+    do {
+        const wchar_t* headers = L"Content-Type: application/json\r\n";
+        const DWORD totalLen = static_cast<DWORD>(bodyJson.size());
+        if (!WinHttpSendRequest(hRequest, headers, DWORD(-1),
+                                hasPin ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(bodyJson.data()),
+                                hasPin ? 0 : totalLen,
+                                totalLen,
+                                hasPin ? reinterpret_cast<DWORD_PTR>(&pinCtx) : 0)) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_WINHTTP_CANNOT_CONNECT || err == ERROR_WINHTTP_TIMEOUT) {
+                res = RegisterResult::ConnectFailed;
+            }
+            break;
+        }
+        if (hasPin) {
+            if (!CheckWinHttpPinResult(hRequest, pinCtx)) {
+                res = RegisterResult::CertMismatch;
+                break;
+            }
+            if (!WinHttpWriteAllExact(hRequest,
+                                      reinterpret_cast<const uint8_t*>(bodyJson.data()),
+                                      bodyJson.size(), cancelFlag)) {
+                break;
+            }
+        }
+        if (!WinHttpReceiveResponse(hRequest, nullptr)) {
+            break;
+        }
+        const DWORD status = WinHttpReadStatusCode(hRequest);
+        if (status != 200) break;
+
+        std::string respBody;
+        if (!WinHttpReadBodyLimited(hRequest, 65536, &respBody, cancelFlag)) {
+            break;
+        }
+        PeerInfo parsed;
+        if (!ParseAnnouncementJson(respBody, &parsed, nullptr)) {
+            break;
+        }
+        if (useHttps && !hasPin) {
+            // Blind discovery scan: only accept peer if TLS cert matches self-reported fingerprint.
+            if (!VerifyWinHttpServerCertFingerprint(hRequest, parsed.fingerprint)) {
+                res = RegisterResult::CertMismatch;
+                break;
+            }
+        }
+        parsed.ip = ip;
+        if (parsed.protocol.empty()) parsed.protocol = useHttps ? "https" : "http";
+        if (outPeer) *outPeer = std::move(parsed);
+        res = RegisterResult::Ok;
+    } while (false);
+
+    if (hasPin) {
+        WinHttpSetStatusCallback(hRequest, nullptr, 0, 0);
+    }
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    return res;
+}
+
+}  // namespace detail
+
+class PeerTable {
+   public:
+    void Upsert(const PeerInfo& peer, const std::string& selfFingerprint, uint64_t nowMs) {
+        if (peer.fingerprint.empty()) return;
+        const std::string key = detail::ToLowerAscii(peer.fingerprint);
+        if (!selfFingerprint.empty() && key == detail::ToLowerAscii(selfFingerprint)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = peers_.find(key);
+        if (it == peers_.end()) {
+            PeerInfo copy = peer;
+            copy.lastSeenMs = nowMs;
+            peers_.emplace(key, std::move(copy));
+        } else {
+            PeerInfo& existing = it->second;
+            existing.alias = peer.alias;
+            existing.fingerprint = peer.fingerprint;
+            existing.port = peer.port;
+            existing.download = peer.download;
+            existing.lastSeenMs = nowMs;
+            if (!peer.model.empty()) existing.model = peer.model;
+            if (!peer.deviceType.empty()) existing.deviceType = peer.deviceType;
+            if (!peer.ip.empty()) existing.ip = peer.ip;
+            if (!peer.protocol.empty()) existing.protocol = peer.protocol;
+        }
+    }
+
+    void PruneStale(uint64_t nowMs, uint64_t ttlMs = 90000) {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto it = peers_.begin(); it != peers_.end();) {
+            if (nowMs > it->second.lastSeenMs && (nowMs - it->second.lastSeenMs) > ttlMs) {
+                it = peers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    std::vector<PeerInfo> Snapshot() const {
+        std::vector<PeerInfo> out;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            out.reserve(peers_.size());
+            for (const auto& kv : peers_) {
+                out.push_back(kv.second);
+            }
+        }
+        std::sort(out.begin(), out.end(), [](const PeerInfo& a, const PeerInfo& b) {
+            const std::string la = detail::ToLowerAscii(a.alias);
+            const std::string lb = detail::ToLowerAscii(b.alias);
+            if (la != lb) return la < lb;
+            return detail::ToLowerAscii(a.fingerprint) < detail::ToLowerAscii(b.fingerprint);
+        });
+        return out;
+    }
+
+   private:
+    mutable std::mutex mu_;
+    std::unordered_map<std::string, PeerInfo> peers_;
+};
+
+struct DiscoveryConfig {
+    std::function<PeerInfo()> getSelfInfo;
+    bool receiveEnabled = true;
+    uint16_t preferredPort = kDefaultPort;
+};
+
+class DiscoveryService {
+   public:
+    DiscoveryService() = default;
+    ~DiscoveryService() { Stop(); }
+    DiscoveryService(const DiscoveryService&) = delete;
+    DiscoveryService& operator=(const DiscoveryService&) = delete;
+
+    bool Start(const DiscoveryConfig& cfg) {
+        Stop();
+
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            return false;
+        }
+        wsaStarted_ = true;
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            config_ = cfg;
+            replyQueue_.clear();
+        }
+        stopping_.store(false, std::memory_order_release);
+        announceRequested_.store(cfg.receiveEnabled, std::memory_order_release);
+
+        SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock == INVALID_SOCKET) {
+            WSACleanup();
+            wsaStarted_ = false;
+            return false;
+        }
+
+        BOOL reuse = TRUE;
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR,
+                   reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+        const uint16_t targetPort = cfg.preferredPort ? cfg.preferredPort : kDefaultPort;
+        sockaddr_in bindAddr{};
+        bindAddr.sin_family = AF_INET;
+        bindAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+        bindAddr.sin_port = htons(targetPort);
+        if (bind(sock, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
+            bindAddr.sin_port = 0;
+            if (bind(sock, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
+                closesocket(sock);
+                WSACleanup();
+                wsaStarted_ = false;
+                return false;
+            }
+        }
+
+        DWORD ttl = 2;
+        setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL,
+                   reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+        DWORD loop = 1;
+        setsockopt(sock, IPPROTO_IP, IP_MULTICAST_LOOP,
+                   reinterpret_cast<const char*>(&loop), sizeof(loop));
+
+        const auto adapters = detail::EnumerateActiveIpv4Adapters();
+        std::vector<in_addr> ifAddrs;
+        ifAddrs.reserve(adapters.size());
+        for (const auto& a : adapters) {
+            ifAddrs.push_back(a.addr);
+        }
+        detail::JoinMulticastOnAdapters(sock, ifAddrs, kMulticastGroup);
+
+        udpSock_ = sock;
+        multicastPort_ = targetPort;
+        running_ = true;
+
+        recvThread_ = std::thread([this]() { RecvLoop(); });
+        replyThread_ = std::thread([this]() { ReplyLoop(); });
+        return true;
+    }
+
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopping_.store(true, std::memory_order_release);
+        }
+        replyCv_.notify_all();
+        scanCv_.notify_all();
+
+        if (scanThread_.joinable()) {
+            scanThread_.join();
+        }
+        scanRunning_.store(false, std::memory_order_release);
+        if (recvThread_.joinable()) {
+            recvThread_.join();
+        }
+        if (replyThread_.joinable()) {
+            replyThread_.join();
+        }
+        if (udpSock_ != INVALID_SOCKET) {
+            closesocket(udpSock_);
+            udpSock_ = INVALID_SOCKET;
+        }
+        if (wsaStarted_) {
+            WSACleanup();
+            wsaStarted_ = false;
+        }
+        running_ = false;
+    }
+
+    void UpdateConfig(const DiscoveryConfig& cfg) {
+        std::lock_guard<std::mutex> lock(mu_);
+        config_ = cfg;
+    }
+
+    void AnnounceNow() {
+        announceRequested_.store(true, std::memory_order_release);
+    }
+
+    void RefreshWithSubnetScan() {
+        AnnounceNow();
+        if (!running_ || stopping_.load(std::memory_order_acquire)) return;
+        bool expected = false;
+        if (!scanRunning_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        if (scanThread_.joinable()) {
+            scanThread_.join();
+        }
+        scanThread_ = std::thread([this]() {
+            RunSubnetScanLoop();
+            scanRunning_.store(false, std::memory_order_release);
+        });
+    }
+
+    void RecordPeer(const PeerInfo& peer) {
+        const PeerInfo self = SnapshotSelfInfo();
+        peerTable_.Upsert(peer, self.fingerprint, GetTickCount64());
+    }
+
+    std::vector<PeerInfo> Peers() const {
+        return peerTable_.Snapshot();
+    }
+
+   private:
+    struct PendingReply {
+        PeerInfo peer;
+        sockaddr_in fromAddr{};
+    };
+
+    static constexpr size_t kMaxPendingReplies = 16;
+    static constexpr uint64_t kAnnounceIntervalMs = 30000;
+    static constexpr uint64_t kPruneIntervalMs = 1000;
+    static constexpr int kSubnetScanWaitMs = 1500;
+    static constexpr size_t kMaxScanWorkers = 16;
+    static constexpr DWORD kScanConnectTimeoutMs = 400;
+    static constexpr DWORD kScanIoTimeoutMs = 600;
+
+    DiscoveryConfig SnapshotConfig() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return config_;
+    }
+
+    PeerInfo SnapshotSelfInfo() const {
+        DiscoveryConfig cfg = SnapshotConfig();
+        PeerInfo self = cfg.getSelfInfo ? cfg.getSelfInfo() : PeerInfo{};
+        if (self.port == 0 && cfg.preferredPort != 0) {
+            self.port = cfg.preferredPort;
+        }
+        return self;
+    }
+
+    void SendMulticastAnnouncement(bool announce) {
+        if (udpSock_ == INVALID_SOCKET) return;
+        const PeerInfo self = SnapshotSelfInfo();
+        if (self.fingerprint.empty()) return;
+        const std::string json = BuildAnnouncementJson(self, announce);
+
+        in_addr group{};
+        if (!detail::ParseIpv4String(kMulticastGroup, &group)) return;
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_addr = group;
+        dst.sin_port = htons(multicastPort_);
+
+        const auto adapters = detail::EnumerateActiveIpv4Adapters();
+        std::lock_guard<std::mutex> sLock(sendMu_);
+        if (udpSock_ == INVALID_SOCKET) return;
+        if (adapters.empty()) {
+            sendto(udpSock_, json.data(), static_cast<int>(json.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            return;
+        }
+        for (const auto& a : adapters) {
+            setsockopt(udpSock_, IPPROTO_IP, IP_MULTICAST_IF,
+                       reinterpret_cast<const char*>(&a.addr), sizeof(a.addr));
+            sendto(udpSock_, json.data(), static_cast<int>(json.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        }
+    }
+
+    void SendUnicastUdpReply(const sockaddr_in& toAddr, uint16_t port) {
+        if (udpSock_ == INVALID_SOCKET) return;
+        const PeerInfo self = SnapshotSelfInfo();
+        if (self.fingerprint.empty()) return;
+        const std::string json = BuildAnnouncementJson(self, false);
+
+        sockaddr_in dst = toAddr;
+        dst.sin_port = htons(port ? port : multicastPort_);
+        std::lock_guard<std::mutex> sLock(sendMu_);
+        if (udpSock_ == INVALID_SOCKET) return;
+        const int sent = sendto(udpSock_, json.data(), static_cast<int>(json.size()), 0,
+                                reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        if (sent == SOCKET_ERROR) {
+            in_addr group{};
+            if (detail::ParseIpv4String(kMulticastGroup, &group)) {
+                dst.sin_addr = group;
+                dst.sin_port = htons(multicastPort_);
+                sendto(udpSock_, json.data(), static_cast<int>(json.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            }
+        }
+    }
+
+    void RecvLoop() {
+        uint64_t lastAnnounceMs = 0;
+        uint64_t lastPruneMs = GetTickCount64();
+        char buf[8192];
+
+        while (!stopping_.load(std::memory_order_acquire)) {
+            const uint64_t nowMs = GetTickCount64();
+            if (announceRequested_.exchange(false, std::memory_order_acq_rel) ||
+                (lastAnnounceMs != 0 && (nowMs - lastAnnounceMs) >= kAnnounceIntervalMs)) {
+                const DiscoveryConfig cfg = SnapshotConfig();
+                if (cfg.receiveEnabled) {
+                    SendMulticastAnnouncement(true);
+                }
+                lastAnnounceMs = nowMs;
+            }
+            if ((nowMs - lastPruneMs) >= kPruneIntervalMs) {
+                peerTable_.PruneStale(nowMs);
+                lastPruneMs = nowMs;
+            }
+
+            fd_set fds{};
+            FD_ZERO(&fds);
+            FD_SET(udpSock_, &fds);
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 50000;
+            const int r = select(0, &fds, nullptr, nullptr, &tv);
+            if (r <= 0) continue;
+
+            sockaddr_in from{};
+            int fromLen = sizeof(from);
+            const int n = recvfrom(udpSock_, buf, sizeof(buf), 0,
+                                   reinterpret_cast<sockaddr*>(&from), &fromLen);
+            if (n <= 0) continue;
+
+            PeerInfo peer;
+            bool announce = false;
+            if (!ParseAnnouncementJson(std::string_view(buf, static_cast<size_t>(n)),
+                                       &peer, &announce)) {
+                continue;
+            }
+            const PeerInfo self = SnapshotSelfInfo();
+            if (peer.fingerprint.empty() ||
+                (!self.fingerprint.empty() &&
+                 detail::ToLowerAscii(peer.fingerprint) == detail::ToLowerAscii(self.fingerprint))) {
+                continue;
+            }
+            peer.ip = detail::FormatPeerIpv4(from);
+            peerTable_.Upsert(peer, self.fingerprint, GetTickCount64());
+
+            if (announce && SnapshotConfig().receiveEnabled) {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (replyQueue_.size() < kMaxPendingReplies) {
+                    replyQueue_.push_back(PendingReply{peer, from});
+                    replyCv_.notify_one();
+                }
+            }
+        }
+    }
+
+    void ReplyLoop() {
+        HINTERNET hSession = WinHttpOpen(L"DynamicIsland-LocalSend/2.1",
+                                         WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                         WINHTTP_NO_PROXY_NAME,
+                                         WINHTTP_NO_PROXY_BYPASS, 0);
+        for (;;) {
+            PendingReply item;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                replyCv_.wait(lock, [this]() {
+                    return stopping_.load(std::memory_order_acquire) || !replyQueue_.empty();
+                });
+                if (stopping_.load(std::memory_order_acquire)) break;
+                item = std::move(replyQueue_.front());
+                replyQueue_.pop_front();
+            }
+
+            if (!SnapshotConfig().receiveEnabled) continue;
+
+            const PeerInfo self = SnapshotSelfInfo();
+            const bool useHttps = (detail::ToLowerAscii(item.peer.protocol) != "http");
+            bool registered = false;
+            if (hSession && !self.fingerprint.empty() && item.peer.port != 0 &&
+                (!useHttps || detail::IsHexOfLength(item.peer.fingerprint, 64))) {
+                const std::string body = BuildAnnouncementJson(self, false);
+                PeerInfo updatedPeer;
+                const auto regRes = detail::PostRegisterRequest(
+                    hSession, item.peer.ip, item.peer.port, useHttps,
+                    useHttps ? item.peer.fingerprint : std::string(),
+                    body, 1500, 2000, &updatedPeer, &stopping_);
+                if (regRes == detail::RegisterResult::Ok) {
+                    registered = true;
+                    peerTable_.Upsert(updatedPeer, self.fingerprint, GetTickCount64());
+                }
+            }
+            if (!registered && !stopping_.load(std::memory_order_acquire)) {
+                SendUnicastUdpReply(item.fromAddr, item.peer.port);
+            }
+        }
+        if (hSession) {
+            WinHttpCloseHandle(hSession);
+        }
+    }
+
+    void RunSubnetScanLoop() {
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(kSubnetScanWaitMs);
+            scanCv_.wait_until(lock, deadline, [this]() {
+                return stopping_.load(std::memory_order_acquire);
+            });
+        }
+        if (stopping_.load(std::memory_order_acquire)) return;
+        if (!peerTable_.Snapshot().empty()) return;
+
+        const auto primary = detail::SelectPrimaryIpv4Adapter(detail::EnumerateActiveIpv4Adapters());
+        if (!primary.has_value()) return;
+
+        const uint32_t selfHost = ntohl(primary->addr.s_addr);
+        const uint32_t netBase = selfHost & 0xFFFFFF00u;
+        const uint8_t selfLastOctet = static_cast<uint8_t>(selfHost & 0xFFu);
+
+        const PeerInfo self = SnapshotSelfInfo();
+        if (self.fingerprint.empty()) return;
+        const std::string regBody = BuildAnnouncementJson(self, SnapshotConfig().receiveEnabled);
+        const uint16_t scanPort = SnapshotConfig().preferredPort
+                                      ? SnapshotConfig().preferredPort
+                                      : kDefaultPort;
+
+        HINTERNET hSession = WinHttpOpen(L"DynamicIsland-LocalSend/2.1",
+                                         WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                         WINHTTP_NO_PROXY_NAME,
+                                         WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!hSession) return;
+
+        std::atomic<uint32_t> nextHost{1};
+        std::vector<std::thread> workers;
+        workers.reserve(kMaxScanWorkers);
+        for (size_t w = 0; w < kMaxScanWorkers; ++w) {
+            workers.emplace_back([&]() {
+                for (;;) {
+                    if (stopping_.load(std::memory_order_acquire)) break;
+                    const uint32_t host = nextHost.fetch_add(1, std::memory_order_relaxed);
+                    if (host > 254u) break;
+                    if (host == selfLastOctet) continue;
+
+                    in_addr targetAddr{};
+                    targetAddr.s_addr = htonl(netBase | host);
+                    const std::string ip = detail::FormatIpv4Addr(targetAddr);
+
+                    PeerInfo found;
+                    auto res = detail::PostRegisterRequest(
+                        hSession, ip, scanPort, true, std::string(), regBody,
+                        kScanConnectTimeoutMs, kScanIoTimeoutMs, &found, &stopping_);
+                    if (res == detail::RegisterResult::Failed &&
+                        !stopping_.load(std::memory_order_acquire)) {
+                        res = detail::PostRegisterRequest(
+                            hSession, ip, scanPort, false, std::string(), regBody,
+                            kScanConnectTimeoutMs, kScanIoTimeoutMs, &found, &stopping_);
+                    }
+                    if (res == detail::RegisterResult::Ok) {
+                        peerTable_.Upsert(found, self.fingerprint, GetTickCount64());
+                    }
+                }
+            });
+        }
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+        WinHttpCloseHandle(hSession);
+    }
+
+    mutable std::mutex mu_;
+    std::mutex sendMu_;
+    std::condition_variable replyCv_;
+    std::condition_variable scanCv_;
+    DiscoveryConfig config_;
+    PeerTable peerTable_;
+    std::deque<PendingReply> replyQueue_;
+    SOCKET udpSock_ = INVALID_SOCKET;
+    uint16_t multicastPort_ = kDefaultPort;
+    std::atomic<bool> stopping_{false};
+    std::atomic<bool> announceRequested_{false};
+    std::atomic<bool> scanRunning_{false};
+    bool running_ = false;
+    bool wsaStarted_ = false;
+    std::thread recvThread_;
+    std::thread replyThread_;
+    std::thread scanThread_;
+};
+
+struct SendCallbacks {
+    std::function<void(const std::wstring& fileName, int fileIndex, int fileCount, uint64_t done, uint64_t total, double speedBps)> onProgress;
+    std::function<void()> onPinRequired;
+    std::function<void(const std::wstring& summary)> onSuccess;
+    std::function<void(const std::wstring& reason)> onFailure;
+};
+
+class SendClient {
+   public:
+    SendClient() = default;
+    ~SendClient() {
+        Cancel();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+    SendClient(const SendClient&) = delete;
+    SendClient& operator=(const SendClient&) = delete;
+
+    bool StartSend(const PeerInfo& self,
+                   const PeerInfo& target,
+                   const std::vector<FileEntry>& files,
+                   const std::string& pin,
+                   SendCallbacks cb) {
+        if (worker_.joinable()) {
+            if (sending_.load(std::memory_order_acquire)) {
+                Cancel();
+            }
+            worker_.join();
+        }
+        if (target.ip.empty() || target.port == 0 || files.empty()) {
+            return false;
+        }
+        cancelled_.store(false, std::memory_order_release);
+        sending_.store(true, std::memory_order_release);
+        worker_ = std::thread([this, self, target, files, pin, cb = std::move(cb)]() mutable {
+            RunSendWorker(self, target, files, pin, std::move(cb));
+        });
+        return true;
+    }
+
+    void Cancel() {
+        cancelled_.store(true, std::memory_order_release);
+        HINTERNET toClose = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(handleMu_);
+            toClose = activeRequest_;
+            activeRequest_ = nullptr;
+        }
+        if (toClose) {
+            WinHttpCloseHandle(toClose);
+        }
+    }
+
+    bool IsSending() const {
+        return sending_.load(std::memory_order_acquire);
+    }
+
+   private:
+    class ActiveRequestScope {
+       public:
+        explicit ActiveRequestScope(SendClient* owner) : owner_(owner) {}
+        ~ActiveRequestScope() { Close(); }
+        ActiveRequestScope(const ActiveRequestScope&) = delete;
+        ActiveRequestScope& operator=(const ActiveRequestScope&) = delete;
+
+        bool Attach(HINTERNET h, bool hasCallback) {
+            std::lock_guard<std::mutex> lock(owner_->handleMu_);
+            if (owner_->cancelled_.load(std::memory_order_acquire)) {
+                if (hasCallback) WinHttpSetStatusCallback(h, nullptr, 0, 0);
+                WinHttpCloseHandle(h);
+                return false;
+            }
+            handle_ = h;
+            hasCallback_ = hasCallback;
+            owner_->activeRequest_ = h;
+            return true;
+        }
+
+        HINTERNET Get() const { return handle_; }
+
+        void Close() {
+            if (!handle_) return;
+            HINTERNET toClose = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(owner_->handleMu_);
+                if (owner_->activeRequest_ == handle_) {
+                    owner_->activeRequest_ = nullptr;
+                    toClose = handle_;
+                }
+                handle_ = nullptr;
+            }
+            if (toClose) {
+                if (hasCallback_) WinHttpSetStatusCallback(toClose, nullptr, 0, 0);
+                WinHttpCloseHandle(toClose);
+            }
+            hasCallback_ = false;
+        }
+
+       private:
+        SendClient* owner_;
+        HINTERNET handle_ = nullptr;
+        bool hasCallback_ = false;
+    };
+
+    static bool WriteChunkedPiece(HINTERNET hRequest,
+                                  const uint8_t* data,
+                                  size_t len,
+                                  const std::atomic<bool>* cancelFlag) {
+        if (len == 0) return true;
+        char hdr[32] = {};
+        const int hdrLen = snprintf(hdr, sizeof(hdr), "%zx\r\n", len);
+        if (hdrLen <= 0) return false;
+        if (!detail::WinHttpWriteAllExact(hRequest, reinterpret_cast<const uint8_t*>(hdr),
+                                          static_cast<size_t>(hdrLen), cancelFlag)) {
+            return false;
+        }
+        if (!detail::WinHttpWriteAllExact(hRequest, data, len, cancelFlag)) {
+            return false;
+        }
+        static constexpr const uint8_t kCrlf[] = {'\r', '\n'};
+        return detail::WinHttpWriteAllExact(hRequest, kCrlf, 2, cancelFlag);
+    }
+
+    static void SendBestEffortCancel(HINTERNET hConnect,
+                                     bool useHttps,
+                                     const std::string& expectedFp,
+                                     const std::string& sessionId) {
+        if (!hConnect || sessionId.empty()) return;
+        if (useHttps && !detail::IsHexOfLength(expectedFp, 64)) return;
+
+        const std::wstring path =
+            L"/api/localsend/v2/cancel?sessionId=" +
+            SharedJson::FromUtf8(detail::UrlEncode(sessionId));
+        HINTERNET hReq = WinHttpOpenRequest(hConnect, L"POST", path.c_str(),
+                                            nullptr, WINHTTP_NO_REFERER,
+                                            WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                            useHttps ? WINHTTP_FLAG_SECURE : 0);
+        if (!hReq) return;
+        WinHttpSetTimeouts(hReq, 1500, 1500, 1500, 1500);
+        detail::WinHttpPinContext pinCtx;
+        pinCtx.expectedFingerprint = expectedFp;
+        detail::ConfigureWinHttpRequestSecurity(hReq, useHttps, useHttps ? &pinCtx : nullptr);
+        if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                               WINHTTP_NO_REQUEST_DATA, 0, 0,
+                               useHttps ? reinterpret_cast<DWORD_PTR>(&pinCtx) : 0)) {
+            if (!useHttps || detail::CheckWinHttpPinResult(hReq, pinCtx)) {
+                WinHttpReceiveResponse(hReq, nullptr);
+            }
+        }
+        if (useHttps) {
+            WinHttpSetStatusCallback(hReq, nullptr, 0, 0);
+        }
+        WinHttpCloseHandle(hReq);
+    }
+
+    void RunSendWorker(const PeerInfo& self,
+                       const PeerInfo& target,
+                       const std::vector<FileEntry>& rawFiles,
+                       const std::string& pin,
+                       SendCallbacks cb) {
+        struct SendingGuard {
+            std::atomic<bool>& flag;
+            ~SendingGuard() { flag.store(false, std::memory_order_release); }
+        } sendingGuard{sending_};
+
+        const bool useHttps = (detail::ToLowerAscii(target.protocol) != "http");
+        const std::string expectedFp = detail::ToLowerAscii(target.fingerprint);
+        if (useHttps && !detail::IsHexOfLength(expectedFp, 64)) {
+            if (cb.onFailure) {
+                cb.onFailure(L"Certificate verification failed: invalid recipient fingerprint.");
+            }
+            return;
+        }
+
+        // Normalize prepared file entries
+        std::vector<FileEntry> files = rawFiles;
+        bool isTextOnly = (files.size() == 1 && files[0].isText);
+        if (isTextOnly) {
+            if (files[0].id.empty()) files[0].id = "f1";
+            if (files[0].fileName.empty()) files[0].fileName = "message.txt";
+            if (files[0].fileType.empty()) files[0].fileType = "text/plain";
+            files[0].size = files[0].preview.size();
+        } else {
+            for (size_t i = 0; i < files.size(); ++i) {
+                if (files[i].id.empty()) files[i].id = "f" + std::to_string(i + 1);
+                for (char& c : files[i].fileName) {
+                    if (c == '\\') c = '/';
+                }
+                if (files[i].fileType.empty()) {
+                    files[i].fileType = files[i].sourcePath.empty()
+                                            ? "application/octet-stream"
+                                            : GuessMimeType(files[i].sourcePath);
+                }
+                if (!files[i].sourcePath.empty()) {
+                    uint64_t diskSize = 0;
+                    if (!detail::GetRegularFileSize(files[i].sourcePath, &diskSize)) {
+                        if (cb.onFailure) {
+                            cb.onFailure(L"Failed to read file: " +
+                                         SharedJson::FromUtf8(files[i].fileName));
+                        }
+                        return;
+                    }
+                    files[i].size = diskSize;
+                }
+            }
+            isTextOnly = detail::IsTextOnlyPrepare(files);
+        }
+
+        if (cancelled_.load(std::memory_order_acquire)) {
+            if (cb.onFailure) cb.onFailure(L"Transfer cancelled.");
+            return;
+        }
+
+        HINTERNET hSession = WinHttpOpen(L"DynamicIsland-LocalSend/2.1",
+                                         WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                         WINHTTP_NO_PROXY_NAME,
+                                         WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!hSession) {
+            if (cb.onFailure) cb.onFailure(L"Failed to initialize network client.");
+            return;
+        }
+
+        const std::wstring wideHost = SharedJson::FromUtf8(target.ip);
+        HINTERNET hConnect = WinHttpConnect(hSession, wideHost.c_str(), target.port, 0);
+        if (!hConnect) {
+            WinHttpCloseHandle(hSession);
+            if (cb.onFailure) cb.onFailure(L"Failed to connect to recipient.");
+            return;
+        }
+
+        std::string sessionId;
+        bool succeeded = false;
+        bool pinRequired = false;
+        bool certFailed = false;
+        std::wstring failReason;
+
+        do {
+            // 0. When sending over HTTPS with a PIN, verify the server certificate on a pin-free
+            //    pre-flight request (POST /api/localsend/v2/info, dwOptionalLength = 0, total = 1,
+            //    no body written) so ?pin=... never leaves on a mismatched cert and WinHttpSendRequest
+            //    returns immediately after the TLS handshake without waiting for a response.
+            if (useHttps && !pin.empty()) {
+                ActiveRequestScope preScope(this);
+                HINTERNET hPreReq = WinHttpOpenRequest(hConnect, L"POST", L"/api/localsend/v2/info",
+                                                       nullptr, WINHTTP_NO_REFERER,
+                                                       WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                       WINHTTP_FLAG_SECURE);
+                if (!hPreReq) {
+                    failReason = L"Failed to create TLS verification request.";
+                    break;
+                }
+                WinHttpSetTimeouts(hPreReq, 5000, 5000, 5000, 5000);
+                detail::WinHttpPinContext prePinCtx;
+                prePinCtx.expectedFingerprint = expectedFp;
+                detail::ConfigureWinHttpRequestSecurity(hPreReq, true, &prePinCtx);
+                if (!preScope.Attach(hPreReq, true)) {
+                    failReason = L"Transfer cancelled.";
+                    break;
+                }
+                if (!WinHttpSendRequest(preScope.Get(),
+                                        L"Connection: close\r\n", DWORD(-1),
+                                        WINHTTP_NO_REQUEST_DATA, 0, 1,
+                                        reinterpret_cast<DWORD_PTR>(&prePinCtx))) {
+                    failReason = cancelled_.load(std::memory_order_acquire)
+                                     ? L"Transfer cancelled."
+                                     : L"Failed to reach recipient.";
+                    break;
+                }
+                if (!detail::CheckWinHttpPinResult(preScope.Get(), prePinCtx) ||
+                    !VerifyWinHttpServerCertFingerprint(preScope.Get(), expectedFp)) {
+                    certFailed = true;
+                    failReason = L"Certificate verification failed: recipient fingerprint mismatch.";
+                    break;
+                }
+            }
+
+            // 1. POST /api/localsend/v2/prepare-upload
+            std::string prepPathUtf8 = "/api/localsend/v2/prepare-upload";
+            if (!pin.empty()) {
+                prepPathUtf8 += "?pin=" + detail::UrlEncode(pin);
+            }
+            const std::wstring prepPath = SharedJson::FromUtf8(prepPathUtf8);
+            const std::string prepJson = BuildPrepareUploadJson(self, files);
+
+            PrepareUploadResponse prepResp;
+            {
+                ActiveRequestScope reqScope(this);
+                HINTERNET hReq = WinHttpOpenRequest(hConnect, L"POST", prepPath.c_str(),
+                                                    nullptr, WINHTTP_NO_REFERER,
+                                                    WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                    useHttps ? WINHTTP_FLAG_SECURE : 0);
+                if (!hReq) {
+                    failReason = L"Failed to create prepare-upload request.";
+                    break;
+                }
+                // Wait longer than the receiver's 60s prompt timeout.
+                WinHttpSetTimeouts(hReq, 5000, 5000, 15000, 70000);
+                detail::WinHttpPinContext pinCtx;
+                pinCtx.expectedFingerprint = expectedFp;
+                detail::ConfigureWinHttpRequestSecurity(hReq, useHttps, useHttps ? &pinCtx : nullptr);
+                if (!reqScope.Attach(hReq, useHttps)) {
+                    failReason = L"Transfer cancelled.";
+                    break;
+                }
+
+                // Send headers with dwOptionalLength = 0 so no JSON body bytes leave before pinning succeeds.
+                if (!WinHttpSendRequest(reqScope.Get(),
+                                        L"Content-Type: application/json\r\n",
+                                        DWORD(-1),
+                                        WINHTTP_NO_REQUEST_DATA,
+                                        0,
+                                        static_cast<DWORD>(prepJson.size()),
+                                        useHttps ? reinterpret_cast<DWORD_PTR>(&pinCtx) : 0)) {
+                    failReason = cancelled_.load(std::memory_order_acquire)
+                                     ? L"Transfer cancelled."
+                                     : L"Failed to reach recipient.";
+                    break;
+                }
+                if (useHttps && !detail::CheckWinHttpPinResult(reqScope.Get(), pinCtx)) {
+                    certFailed = true;
+                    failReason = L"Certificate verification failed: recipient fingerprint mismatch.";
+                    break;
+                }
+                if (!detail::WinHttpWriteAllExact(reqScope.Get(),
+                                                  reinterpret_cast<const uint8_t*>(prepJson.data()),
+                                                  prepJson.size(), &cancelled_)) {
+                    failReason = cancelled_.load(std::memory_order_acquire)
+                                     ? L"Transfer cancelled."
+                                     : L"Failed to send transfer metadata.";
+                    break;
+                }
+                if (!WinHttpReceiveResponse(reqScope.Get(), nullptr)) {
+                    failReason = cancelled_.load(std::memory_order_acquire)
+                                     ? L"Transfer cancelled."
+                                     : L"Recipient did not respond.";
+                    break;
+                }
+                const DWORD status = detail::WinHttpReadStatusCode(reqScope.Get());
+                if (status == 204) {
+                    succeeded = true;
+                    break;
+                }
+                if (status == 401) {
+                    pinRequired = true;
+                    break;
+                }
+                if (status == 403) {
+                    failReason = L"Transfer was declined by the recipient.";
+                    break;
+                }
+                if (status == 409) {
+                    failReason = L"Recipient is busy with another transfer.";
+                    break;
+                }
+                if (status != 200) {
+                    failReason = L"Recipient rejected the transfer (HTTP " +
+                                 std::to_wstring(status) + L").";
+                    break;
+                }
+
+                std::string respBody;
+                if (!detail::WinHttpReadBodyLimited(reqScope.Get(), kMaxPrepareJsonBytes,
+                                                    &respBody, &cancelled_) ||
+                    !ParsePrepareUploadResponse(respBody, &prepResp)) {
+                    failReason = cancelled_.load(std::memory_order_acquire)
+                                     ? L"Transfer cancelled."
+                                     : L"Invalid response from recipient.";
+                    break;
+                }
+                sessionId = prepResp.sessionId;
+            }
+
+            if (succeeded || pinRequired) break;
+
+            std::unordered_map<std::string, std::string> tokenById;
+            for (const auto& kv : prepResp.fileTokens) {
+                tokenById.emplace(kv.first, kv.second);
+            }
+
+            // 2. Stream each file in fixed 64 KB chunks
+            std::vector<uint8_t> readBuf(kStreamChunkBytes);
+            const int fileCount = static_cast<int>(files.size());
+            bool allUploaded = true;
+
+            for (size_t i = 0; i < files.size(); ++i) {
+                if (cancelled_.load(std::memory_order_acquire)) {
+                    failReason = L"Transfer cancelled.";
+                    allUploaded = false;
+                    break;
+                }
+                const FileEntry& f = files[i];
+                auto tokIt = tokenById.find(f.id);
+                if (tokIt == tokenById.end() || tokIt->second.empty()) {
+                    failReason = L"Recipient did not issue an upload token for all files.";
+                    allUploaded = false;
+                    break;
+                }
+
+                HANDLE hFile = CreateFileW(f.sourcePath.c_str(), GENERIC_READ,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN,
+                                           nullptr);
+                if (hFile == INVALID_HANDLE_VALUE) {
+                    failReason = L"Failed to open file: " + SharedJson::FromUtf8(f.fileName);
+                    allUploaded = false;
+                    break;
+                }
+                struct FileHandleGuard {
+                    HANDLE h;
+                    ~FileHandleGuard() {
+                        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+                    }
+                } fileGuard{hFile};
+
+                LARGE_INTEGER li{};
+                if (!GetFileSizeEx(hFile, &li) || li.QuadPart < 0) {
+                    failReason = L"Failed to read file size: " + SharedJson::FromUtf8(f.fileName);
+                    allUploaded = false;
+                    break;
+                }
+                const uint64_t fileSize = static_cast<uint64_t>(li.QuadPart);
+                const bool useChunked = (fileSize > 0xFFFFFFFFULL);
+
+                const std::string uploadPathUtf8 =
+                    "/api/localsend/v2/upload?sessionId=" + detail::UrlEncode(sessionId) +
+                    "&fileId=" + detail::UrlEncode(f.id) +
+                    "&token=" + detail::UrlEncode(tokIt->second);
+                const std::wstring uploadPath = SharedJson::FromUtf8(uploadPathUtf8);
+                const std::wstring headers =
+                    useChunked ? L"Content-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n"
+                               : L"Content-Type: application/octet-stream\r\n";
+
+                ActiveRequestScope reqScope(this);
+                HINTERNET hReq = WinHttpOpenRequest(hConnect, L"POST", uploadPath.c_str(),
+                                                    nullptr, WINHTTP_NO_REFERER,
+                                                    WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                    useHttps ? WINHTTP_FLAG_SECURE : 0);
+                if (!hReq) {
+                    failReason = L"Failed to create upload request.";
+                    allUploaded = false;
+                    break;
+                }
+                WinHttpSetTimeouts(hReq, 5000, 5000, 30000, 30000);
+                detail::WinHttpPinContext pinCtx;
+                pinCtx.expectedFingerprint = expectedFp;
+                detail::ConfigureWinHttpRequestSecurity(hReq, useHttps, useHttps ? &pinCtx : nullptr);
+                if (!reqScope.Attach(hReq, useHttps)) {
+                    failReason = L"Transfer cancelled.";
+                    allUploaded = false;
+                    break;
+                }
+
+                if (!WinHttpSendRequest(reqScope.Get(), headers.c_str(), DWORD(-1),
+                                        WINHTTP_NO_REQUEST_DATA, 0,
+                                        useChunked ? 0 : static_cast<DWORD>(fileSize),
+                                        useHttps ? reinterpret_cast<DWORD_PTR>(&pinCtx) : 0)) {
+                    failReason = cancelled_.load(std::memory_order_acquire)
+                                     ? L"Transfer cancelled."
+                                     : L"Failed to start file upload.";
+                    allUploaded = false;
+                    break;
+                }
+                if (useHttps && !detail::CheckWinHttpPinResult(reqScope.Get(), pinCtx)) {
+                    certFailed = true;
+                    failReason = L"Certificate verification failed: recipient fingerprint mismatch.";
+                    allUploaded = false;
+                    break;
+                }
+
+                const std::wstring fileNameWide = SharedJson::FromUtf8(f.fileName);
+                const auto startTime = std::chrono::steady_clock::now();
+                auto lastProgress = startTime;
+                uint64_t sentBytes = 0;
+
+                auto emitProgress = [&](bool force) {
+                    if (!cb.onProgress) return;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!force &&
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now - lastProgress)
+                                .count() < 100) {
+                        return;
+                    }
+                    lastProgress = now;
+                    const double elapsedSec =
+                        std::chrono::duration<double>(now - startTime).count();
+                    const double speedBps =
+                        (elapsedSec > 0.001) ? (static_cast<double>(sentBytes) / elapsedSec) : 0.0;
+                    cb.onProgress(fileNameWide, static_cast<int>(i), fileCount,
+                                  sentBytes, fileSize, speedBps);
+                };
+
+                bool streamOk = true;
+                while (sentBytes < fileSize) {
+                    if (cancelled_.load(std::memory_order_acquire)) {
+                        failReason = L"Transfer cancelled.";
+                        streamOk = false;
+                        break;
+                    }
+                    const DWORD want = static_cast<DWORD>(
+                        std::min<uint64_t>(readBuf.size(), fileSize - sentBytes));
+                    DWORD got = 0;
+                    if (!ReadFile(hFile, readBuf.data(), want, &got, nullptr) || got == 0) {
+                        failReason = L"Failed to read file data.";
+                        streamOk = false;
+                        break;
+                    }
+                    const bool wrote = useChunked
+                                           ? WriteChunkedPiece(reqScope.Get(), readBuf.data(), got, &cancelled_)
+                                           : detail::WinHttpWriteAllExact(reqScope.Get(), readBuf.data(), got, &cancelled_);
+                    if (!wrote) {
+                        failReason = cancelled_.load(std::memory_order_acquire)
+                                         ? L"Transfer cancelled."
+                                         : L"Failed to upload file data.";
+                        streamOk = false;
+                        break;
+                    }
+                    sentBytes += got;
+                    emitProgress(false);
+                }
+                if (streamOk && useChunked) {
+                    static constexpr const uint8_t kEndChunk[] = {'0', '\r', '\n', '\r', '\n'};
+                    if (!detail::WinHttpWriteAllExact(reqScope.Get(), kEndChunk, 5, &cancelled_)) {
+                        failReason = cancelled_.load(std::memory_order_acquire)
+                                         ? L"Transfer cancelled."
+                                         : L"Failed to finalize chunked upload.";
+                        streamOk = false;
+                    }
+                }
+                if (!streamOk) {
+                    allUploaded = false;
+                    break;
+                }
+
+                if (!WinHttpReceiveResponse(reqScope.Get(), nullptr)) {
+                    failReason = cancelled_.load(std::memory_order_acquire)
+                                     ? L"Transfer cancelled."
+                                     : L"Recipient disconnected during upload.";
+                    allUploaded = false;
+                    break;
+                }
+                const DWORD status = detail::WinHttpReadStatusCode(reqScope.Get());
+                if (status != 200) {
+                    if (status == 422) {
+                        failReason = L"File checksum mismatch.";
+                    } else if (status == 409) {
+                        failReason = L"Upload conflicted with recipient state.";
+                    } else {
+                        failReason = L"Upload rejected by recipient (HTTP " +
+                                     std::to_wstring(status) + L").";
+                    }
+                    allUploaded = false;
+                    break;
+                }
+                emitProgress(true);
+            }
+
+            if (allUploaded) {
+                succeeded = true;
+            }
+        } while (false);
+
+        if (!succeeded && !pinRequired && !certFailed && !sessionId.empty()) {
+            SendBestEffortCancel(hConnect, useHttps, expectedFp, sessionId);
+        }
+
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+
+        if (succeeded) {
+            if (cb.onSuccess) {
+                const std::wstring summary =
+                    isTextOnly ? L"Text sent" : FormatTransferSummary(files);
+                cb.onSuccess(summary);
+            }
+        } else if (pinRequired) {
+            if (cb.onPinRequired) {
+                cb.onPinRequired();
+            }
+        } else {
+            if (cb.onFailure) {
+                cb.onFailure(failReason.empty() ? L"Transfer failed." : failReason);
+            }
+        }
+    }
+
+    std::mutex handleMu_;
+    HINTERNET activeRequest_ = nullptr;
+    std::atomic<bool> cancelled_{false};
+    std::atomic<bool> sending_{false};
+    std::thread worker_;
+};
+
 } // namespace LocalSendCore
 // ==LocalSendCore end==
 
