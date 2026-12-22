@@ -7,3 +7,8 @@ desktop-live-overlay.wh.cpp
 
 # Local clang compile-check harness (scripts + build artifacts)
 .kiro-build/
+
+# Local git worktrees, SDD scratch, and LocalSend test build artifacts
+.worktrees/
+.superpowers/
+tests/.build/
