@@ -853,6 +853,922 @@ bool TestSchannelWinHttpLoopback128KB() {
     return true;
 }
 
+uint16_t FindUnusedPortRange(uint16_t startPort, int count) {
+    for (uint32_t base = startPort; base + uint32_t(count) <= 65000u; base += uint32_t(count)) {
+        std::vector<SOCKET> held;
+        bool allOk = true;
+        for (int i = 0; i < count; ++i) {
+            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s == INVALID_SOCKET) {
+                allOk = false;
+                break;
+            }
+            BOOL excl = TRUE;
+            setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl),
+                       sizeof(excl));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            addr.sin_port = htons(static_cast<uint16_t>(base + uint32_t(i)));
+            if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                listen(s, 1) != 0) {
+                closesocket(s);
+                allOk = false;
+                break;
+            }
+            held.push_back(s);
+        }
+        for (SOCKET s : held) closesocket(s);
+        if (allOk) return static_cast<uint16_t>(base);
+    }
+    return 0;
+}
+
+SOCKET BindDummyListener(uint16_t port) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(s, 2) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+SOCKET ConnectLoopbackTcp(uint16_t port, int timeoutMs = 5000) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+    DWORD tv = static_cast<DWORD>(timeoutMs);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+bool SendRawAll(SOCKET s, const std::string& data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+        int n = send(s, data.data() + sent, static_cast<int>(std::min<size_t>(data.size() - sent, 32768)), 0);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+struct SimpleHttpResp {
+    int status = 0;
+    bool saw100Continue = false;
+    std::string rawHead;
+    std::string body;
+};
+
+SimpleHttpResp ReadRawHttpResponse(SOCKET s) {
+    SimpleHttpResp resp;
+    std::string buf;
+    char tmp[4096];
+    for (;;) {
+        int n = recv(s, tmp, sizeof(tmp), 0);
+        if (n <= 0) break;
+        buf.append(tmp, static_cast<size_t>(n));
+    }
+    for (;;) {
+        const size_t sep = buf.find("\r\n\r\n");
+        if (sep == std::string::npos) return resp;
+        std::string head = buf.substr(0, sep);
+        const size_t sp1 = head.find(' ');
+        const int code = (sp1 != std::string::npos && sp1 + 4 <= head.size())
+                             ? std::atoi(head.c_str() + sp1 + 1)
+                             : 0;
+        if (code == 100) {
+            resp.saw100Continue = true;
+            buf.erase(0, sep + 4);
+            continue;
+        }
+        resp.status = code;
+        resp.rawHead = std::move(head);
+        resp.body = buf.substr(sep + 4);
+        return resp;
+    }
+}
+
+SimpleHttpResp DoRawHttp(uint16_t port, const std::string& rawRequest) {
+    SOCKET s = ConnectLoopbackTcp(port);
+    if (s == INVALID_SOCKET) return SimpleHttpResp{};
+    SimpleHttpResp resp;
+    if (SendRawAll(s, rawRequest)) {
+        resp = ReadRawHttpResponse(s);
+    }
+    closesocket(s);
+    return resp;
+}
+
+SimpleHttpResp DoPostJson(uint16_t port, const std::string& pathAndQuery, const std::string& body) {
+    std::string req = "POST " + pathAndQuery + " HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                      "Connection: close\r\n\r\n" + body;
+    return DoRawHttp(port, req);
+}
+
+std::string EncodeChunked(const std::string& payload, size_t chunkSize) {
+    std::string out;
+    size_t pos = 0;
+    while (pos < payload.size()) {
+        const size_t take = std::min(chunkSize, payload.size() - pos);
+        char hdr[32] = {};
+        snprintf(hdr, sizeof(hdr), "%zx\r\n", take);
+        out += hdr;
+        out.append(payload.data() + pos, take);
+        out += "\r\n";
+        pos += take;
+    }
+    out += "0\r\n\r\n";
+    return out;
+}
+
+bool ReadFileToString(const std::wstring& path, std::string* out) {
+    if (!out) return false;
+    out->clear();
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
+        CloseHandle(h);
+        return false;
+    }
+    out->resize(static_cast<size_t>(sz.QuadPart));
+    size_t pos = 0;
+    while (pos < out->size()) {
+        DWORD got = 0;
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(out->size() - pos, 65536));
+        if (!ReadFile(h, out->data() + pos, want, &got, nullptr) || got == 0) {
+            CloseHandle(h);
+            return false;
+        }
+        pos += got;
+    }
+    CloseHandle(h);
+    return true;
+}
+
+bool WaitForFileExists(const std::wstring& path, int maxMs) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+        Sleep(10);
+    }
+    return false;
+}
+
+bool WaitForFileDeleted(const std::wstring& path, int maxMs) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+        Sleep(10);
+    }
+    return false;
+}
+
+LocalSendCore::PeerInfo MakeTestPeer(const std::string& alias, const std::string& fp, uint16_t port) {
+    LocalSendCore::PeerInfo p;
+    p.alias = alias;
+    p.model = "Test PC";
+    p.deviceType = "desktop";
+    p.fingerprint = fp;
+    p.port = port;
+    p.protocol = "http";
+    p.download = false;
+    return p;
+}
+
+bool TestHttpServerPortFallbackAndExhaustion() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    const uint16_t basePort = FindUnusedPortRange(45317, 12);
+    if (basePort == 0) {
+        WSACleanup();
+        return false;
+    }
+
+    auto checkImpl = [&]() -> bool {
+        // 1. Pre-bind P -> server falls back to P + 1
+        SOCKET dummy = BindDummyListener(basePort);
+        CHECK(dummy != INVALID_SOCKET);
+
+        LocalSendCore::ServerConfig cfg;
+        cfg.preferredPort = basePort;
+        cfg.encryption = false;
+        cfg.getSelfInfo = [basePort]() { return MakeTestPeer("Self", "self-fp", basePort + 1); };
+
+        LocalSendCore::HttpServer server;
+        const bool started = server.Start(cfg, {});
+        const uint16_t bound = server.BoundPort();
+        server.Stop();
+        closesocket(dummy);
+        CHECK(started);
+        CHECK(bound == basePort + 1);
+        CHECK(server.BoundPort() == 0);
+
+        // 2. Pre-bind P..P+10 (all 11 ports) -> Start fails cleanly with BoundPort() == 0
+        std::vector<SOCKET> allHeld;
+        for (int i = 0; i <= 10; ++i) {
+            SOCKET s = BindDummyListener(static_cast<uint16_t>(basePort + i));
+            if (s == INVALID_SOCKET) {
+                for (SOCKET h : allHeld) closesocket(h);
+                CHECK(false);
+            }
+            allHeld.push_back(s);
+        }
+        const bool startedExhausted = server.Start(cfg, {});
+        const uint16_t boundExhausted = server.BoundPort();
+        server.Stop();
+        for (SOCKET h : allHeld) closesocket(h);
+        CHECK(!startedExhausted);
+        CHECK(boundExhausted == 0);
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    WSACleanup();
+    return ok;
+}
+
+bool TestHttpServerRegisterAndSmuggling() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    const uint16_t basePort = FindUnusedPortRange(45400, 12);
+    if (basePort == 0) {
+        WSACleanup();
+        return false;
+    }
+
+    auto checkImpl = [&]() -> bool {
+        std::mutex cbMu;
+        bool sawRegister = false;
+        LocalSendCore::PeerInfo registeredPeer;
+
+        LocalSendCore::ServerConfig cfg;
+        cfg.preferredPort = basePort;
+        cfg.encryption = false;
+        cfg.getSelfInfo = [basePort]() { return MakeTestPeer("MyDesktop", "fp-desktop-01", basePort); };
+
+        LocalSendCore::ServerCallbacks cb;
+        cb.onPeerRegistered = [&](const LocalSendCore::PeerInfo& peer) {
+            std::lock_guard<std::mutex> lock(cbMu);
+            sawRegister = true;
+            registeredPeer = peer;
+        };
+
+        LocalSendCore::HttpServer server;
+        CHECK(server.Start(cfg, cb));
+        const uint16_t port = server.BoundPort();
+
+        const auto sender = MakeTestPeer("Phone", "fp-phone-99", 53317);
+        const std::string regBody = LocalSendCore::BuildAnnouncementJson(sender, true);
+        const SimpleHttpResp regResp = DoPostJson(port, "/api/localsend/v2/register", regBody);
+
+        // Conflicting Transfer-Encoding: chunked + Content-Length -> 400 Bad Request
+        const std::string smuggleReq =
+            "POST /api/localsend/v2/prepare-upload HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Content-Length: 5\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n"
+            "5\r\nhello\r\n0\r\n\r\n";
+        const SimpleHttpResp smuggleResp = DoRawHttp(port, smuggleReq);
+
+        server.Stop();
+
+        CHECK(regResp.status == 200);
+        LocalSendCore::PeerInfo selfParsed;
+        CHECK(LocalSendCore::ParseAnnouncementJson(regResp.body, &selfParsed));
+        CHECK(selfParsed.alias == "MyDesktop");
+        CHECK(selfParsed.fingerprint == "fp-desktop-01");
+        CHECK(selfParsed.port == port);
+        CHECK(sawRegister);
+        CHECK(registeredPeer.alias == "Phone");
+        CHECK(registeredPeer.fingerprint == "fp-phone-99");
+        CHECK(registeredPeer.ip == "127.0.0.1");
+        CHECK(smuggleResp.status == 400);
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    WSACleanup();
+    return ok;
+}
+
+bool TestHttpServerPrepareUploadPolicies() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    const uint16_t basePort = FindUnusedPortRange(45500, 12);
+    std::wstring saveDir = MakeTempDir(L"prep_pol");
+    if (basePort == 0 || saveDir.empty()) {
+        RemoveDirRecursive(saveDir);
+        WSACleanup();
+        return false;
+    }
+
+    auto checkImpl = [&]() -> bool {
+        std::atomic<bool> sessionBusy{false};
+        std::atomic<bool> blockedForPrompt{false};
+        std::atomic<int> promptCount{0};
+        std::atomic<bool> autoAccept{false};
+        std::mutex cbMu;
+        std::vector<std::thread> responderThreads;
+        std::atomic<bool> holdPrompt{false};
+        std::string pendingPromptSid;
+        std::wstring receivedText;
+        std::vector<std::wstring> receivedPaths;
+        int completeCount = 0;
+
+        LocalSendCore::HttpServer server;
+        struct ThreadJoiner {
+            std::mutex& mu;
+            std::vector<std::thread>& threads;
+            ~ThreadJoiner() {
+                std::vector<std::thread> local;
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    local = std::move(threads);
+                }
+                for (auto& t : local) {
+                    if (t.joinable()) t.join();
+                }
+            }
+        } joiner{cbMu, responderThreads};
+        LocalSendCore::ServerConfig cfg;
+        cfg.preferredPort = basePort;
+        cfg.encryption = false;
+        cfg.quickSave = false;
+        cfg.pin = "1234";
+        cfg.saveFolder = saveDir;
+        cfg.getSelfInfo = [basePort]() { return MakeTestPeer("Self", "self-fp", basePort); };
+
+        LocalSendCore::ServerCallbacks cb;
+        cb.isSessionBusy = [&]() { return sessionBusy.load(); };
+        cb.isBusyOrBlockedForPrompt = [&]() { return blockedForPrompt.load(); };
+        cb.onIncomingPrompt = [&](const std::string& sid, const LocalSendCore::PeerInfo&,
+                                  const std::vector<LocalSendCore::FileEntry>&) {
+            ++promptCount;
+            if (holdPrompt.load()) {
+                std::lock_guard<std::mutex> lock(cbMu);
+                pendingPromptSid = sid;
+                return;
+            }
+            const bool accept = autoAccept.load();
+            std::lock_guard<std::mutex> lock(cbMu);
+            responderThreads.emplace_back([&server, sid, accept]() {
+                Sleep(15);
+                server.RespondToPrompt(sid, accept);
+            });
+        };
+        cb.onReceiveComplete = [&](const std::string&, const LocalSendCore::PeerInfo&,
+                                   const std::vector<std::wstring>& paths, const std::wstring& text) {
+            std::lock_guard<std::mutex> lock(cbMu);
+            ++completeCount;
+            receivedPaths = paths;
+            receivedText = text;
+        };
+
+        CHECK(server.Start(cfg, cb));
+        const uint16_t port = server.BoundPort();
+
+        const auto sender = MakeTestPeer("Sender", "sender-fp", 53317);
+        LocalSendCore::FileEntry okFile;
+        okFile.id = "f1";
+        okFile.fileName = "hello.txt";
+        okFile.fileType = "text/plain";
+        okFile.size = 5;
+        const std::string okReq = LocalSendCore::BuildPrepareUploadJson(sender, {okFile});
+
+        // 1. Oversized Content-Length (> 1 MB) -> 413
+        const std::string bigReq =
+            "POST /api/localsend/v2/prepare-upload?pin=1234 HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(LocalSendCore::kMaxPrepareJsonBytes + 1) + "\r\n"
+            "Connection: close\r\n\r\n";
+        CHECK(DoRawHttp(port, bigReq).status == 413);
+
+        // 1b. Oversized chunked body (> 1 MB) -> 413
+        const std::string oversizedChunked =
+            EncodeChunked(std::string(LocalSendCore::kMaxPrepareJsonBytes + 16, ' '), 65536);
+        const std::string bigChunkedReq =
+            "POST /api/localsend/v2/prepare-upload?pin=1234 HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Content-Type: application/json\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n" + oversizedChunked;
+        CHECK(DoRawHttp(port, bigChunkedReq).status == 413);
+
+        // 2. Wrong / missing PIN -> 401; valid PIN proceeds
+        CHECK(DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=wrong", okReq).status == 401);
+        CHECK(DoPostJson(port, "/api/localsend/v2/prepare-upload", okReq).status == 401);
+
+        // 3. isSessionBusy -> 409 Conflict
+        sessionBusy.store(true);
+        CHECK(DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=1234", okReq).status == 409);
+        sessionBusy.store(false);
+
+        // 4. isBusyOrBlockedForPrompt with quickSave == false -> 403 immediately (no prompt)
+        blockedForPrompt.store(true);
+        CHECK(DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=1234", okReq).status == 403);
+        CHECK(promptCount.load() == 0);
+
+        // 5. isBusyOrBlockedForPrompt with quickSave == true -> succeeds silently
+        cfg.quickSave = true;
+        server.UpdateConfig(cfg);
+        const SimpleHttpResp qsResp = DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=1234", okReq);
+        CHECK(qsResp.status == 200);
+        CHECK(promptCount.load() == 0);
+        LocalSendCore::PrepareUploadResponse qsParsed;
+        CHECK(LocalSendCore::ParsePrepareUploadResponse(qsResp.body, &qsParsed));
+        CHECK(server.HasActiveSession());
+        server.CancelActiveSession();
+        CHECK(!server.HasActiveSession());
+
+        blockedForPrompt.store(false);
+        cfg.quickSave = false;
+        server.UpdateConfig(cfg);
+
+        // 6. Invalid path in multi-file batch -> 400 (all-or-nothing)
+        LocalSendCore::FileEntry badFile;
+        badFile.id = "f2";
+        badFile.fileName = "../escape.txt";
+        badFile.fileType = "text/plain";
+        badFile.size = 10;
+        const std::string badReq = LocalSendCore::BuildPrepareUploadJson(sender, {okFile, badFile});
+        CHECK(DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=1234", badReq).status == 400);
+        CHECK(!server.HasActiveSession());
+
+        // 7. Decline -> 403
+        autoAccept.store(false);
+        CHECK(DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=1234", okReq).status == 403);
+        CHECK(promptCount.load() == 1);
+        CHECK(!server.HasActiveSession());
+
+        // 8. Accept file -> 200 with sessionId & token
+        autoAccept.store(true);
+        const SimpleHttpResp accResp = DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=1234", okReq);
+        CHECK(accResp.status == 200);
+        LocalSendCore::PrepareUploadResponse accParsed;
+        CHECK(LocalSendCore::ParsePrepareUploadResponse(accResp.body, &accParsed));
+        CHECK(!accParsed.sessionId.empty());
+        CHECK(accParsed.fileTokens.size() == 1);
+        CHECK(accParsed.fileTokens[0].first == "f1");
+        CHECK(!accParsed.fileTokens[0].second.empty());
+        server.CancelActiveSession();
+
+        // 9. Text-only accept -> 204 No Content and invokes onReceiveComplete with exact textPayload
+        LocalSendCore::FileEntry textEntry;
+        textEntry.id = "t1";
+        textEntry.fileName = "msg.txt";
+        textEntry.fileType = "text/plain";
+        textEntry.preview = "Xin ch\xC3\xA0o\nLine 2";
+        textEntry.size = textEntry.preview.size();
+        const std::string textReq = LocalSendCore::BuildPrepareUploadJson(sender, {textEntry});
+        const SimpleHttpResp textResp = DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=1234", textReq);
+        CHECK(textResp.status == 204);
+        CHECK(!server.HasActiveSession());
+        {
+            std::lock_guard<std::mutex> lock(cbMu);
+            CHECK(completeCount == 1);
+            CHECK(receivedPaths.empty());
+            CHECK(receivedText == L"Xin ch\u00E0o\nLine 2");
+        }
+
+        // 10. Cancel during prompt wait clears HasActiveSession() and wakes caller immediately
+        holdPrompt.store(true);
+        {
+            std::lock_guard<std::mutex> lock(cbMu);
+            pendingPromptSid.clear();
+        }
+        SimpleHttpResp cancelledPromptResp;
+        std::thread prepThread([&]() {
+            cancelledPromptResp = DoPostJson(port, "/api/localsend/v2/prepare-upload?pin=1234", okReq);
+        });
+        std::string cancelSid;
+        const auto waitSidDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (std::chrono::steady_clock::now() < waitSidDeadline) {
+            {
+                std::lock_guard<std::mutex> lock(cbMu);
+                if (!pendingPromptSid.empty()) {
+                    cancelSid = pendingPromptSid;
+                    break;
+                }
+            }
+            Sleep(10);
+        }
+        CHECK(!cancelSid.empty());
+        CHECK(DoPostJson(port, "/api/localsend/v2/cancel?sessionId=" + cancelSid, "").status == 200);
+        prepThread.join();
+        CHECK(cancelledPromptResp.status == 408);
+        CHECK(!server.HasActiveSession());
+        holdPrompt.store(false);
+
+        for (auto& t : responderThreads) {
+            if (t.joinable()) t.join();
+        }
+        server.Stop();
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    RemoveDirRecursive(saveDir);
+    WSACleanup();
+    return ok;
+}
+
+bool TestHttpServerUploadFlows() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    const uint16_t basePort = FindUnusedPortRange(45600, 12);
+    std::wstring saveDir = MakeTempDir(L"upload_flows");
+    if (basePort == 0 || saveDir.empty()) {
+        RemoveDirRecursive(saveDir);
+        WSACleanup();
+        return false;
+    }
+
+    auto checkImpl = [&]() -> bool {
+        std::mutex cbMu;
+        int completeCount = 0;
+        int progressCount = 0;
+        int failCount = 0;
+        std::vector<std::wstring> savedPaths;
+
+        LocalSendCore::ServerConfig cfg;
+        cfg.preferredPort = basePort;
+        cfg.encryption = false;
+        cfg.quickSave = true;
+        cfg.saveFolder = saveDir;
+        cfg.getSelfInfo = [basePort]() { return MakeTestPeer("Self", "self-fp", basePort); };
+
+        LocalSendCore::ServerCallbacks cb;
+        cb.onReceiveProgress = [&](const std::string&, const LocalSendCore::PeerInfo&,
+                                   const std::wstring&, int, int, uint64_t, uint64_t, double) {
+            std::lock_guard<std::mutex> lock(cbMu);
+            ++progressCount;
+        };
+        cb.onReceiveComplete = [&](const std::string&, const LocalSendCore::PeerInfo&,
+                                   const std::vector<std::wstring>& paths, const std::wstring&) {
+            std::lock_guard<std::mutex> lock(cbMu);
+            ++completeCount;
+            savedPaths = paths;
+        };
+        cb.onReceiveFailed = [&](const std::string&, const std::wstring&) {
+            std::lock_guard<std::mutex> lock(cbMu);
+            ++failCount;
+        };
+
+        LocalSendCore::HttpServer server;
+        CHECK(server.Start(cfg, cb));
+        const uint16_t port = server.BoundPort();
+
+        const auto sender = MakeTestPeer("Sender", "sender-fp", 53317);
+
+        // Batch 1: 0-byte file + 150 KB chunked file in nested subdirectories
+        std::string bigPayload(150 * 1024, '\0');
+        for (size_t i = 0; i < bigPayload.size(); ++i) {
+            bigPayload[i] = static_cast<char>((i * 53 + (i >> 8) * 29 + 7) & 0xFF);
+        }
+        const std::string bigSha = LocalSendCore::Sha256Hex(
+            reinterpret_cast<const uint8_t*>(bigPayload.data()), bigPayload.size());
+
+        LocalSendCore::FileEntry fZero;
+        fZero.id = "zero";
+        fZero.fileName = "empty.bin";
+        fZero.fileType = "application/octet-stream";
+        fZero.size = 0;
+
+        LocalSendCore::FileEntry fBig;
+        fBig.id = "big";
+        fBig.fileName = "sub/deep/big.bin";
+        fBig.fileType = "application/octet-stream";
+        fBig.size = bigPayload.size();
+        fBig.sha256 = bigSha;
+
+        const SimpleHttpResp prepResp = DoPostJson(
+            port, "/api/localsend/v2/prepare-upload",
+            LocalSendCore::BuildPrepareUploadJson(sender, {fZero, fBig}));
+        CHECK(prepResp.status == 200);
+        LocalSendCore::PrepareUploadResponse prep;
+        CHECK(LocalSendCore::ParsePrepareUploadResponse(prepResp.body, &prep));
+        std::string tokZero;
+        std::string tokBig;
+        for (const auto& kv : prep.fileTokens) {
+            if (kv.first == "zero") tokZero = kv.second;
+            if (kv.first == "big") tokBig = kv.second;
+        }
+        CHECK(!tokZero.empty() && !tokBig.empty());
+
+        // Wrong token -> 403 (must NOT kill active session)
+        const std::string badTokReq =
+            "POST /api/localsend/v2/upload?sessionId=" + prep.sessionId +
+            "&fileId=zero&token=wrongtoken HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n\r\n";
+        CHECK(DoRawHttp(port, badTokReq).status == 403);
+        CHECK(server.HasActiveSession());
+
+        // 0-byte upload (with Expect: 100-continue) -> 200 OK
+        const std::string zeroReq =
+            "POST /api/localsend/v2/upload?sessionId=" + prep.sessionId +
+            "&fileId=zero&token=" + tokZero + " HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Content-Length: 0\r\n"
+            "Expect: 100-continue\r\n"
+            "Connection: close\r\n\r\n";
+        const SimpleHttpResp zeroResp = DoRawHttp(port, zeroReq);
+        CHECK(zeroResp.saw100Continue);
+        CHECK(zeroResp.status == 200);
+        CHECK(server.HasActiveSession());  // waiting for second file
+
+        // Chunked 150 KB upload into nested subdirs -> 200 OK
+        const std::string chunkedBody = EncodeChunked(bigPayload, 19000);
+        const std::string bigReq =
+            "POST /api/localsend/v2/upload?sessionId=" + prep.sessionId +
+            "&fileId=big&token=" + tokBig + " HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n" + chunkedBody;
+        CHECK(DoRawHttp(port, bigReq).status == 200);
+        CHECK(!server.HasActiveSession());
+
+        std::string readZero;
+        CHECK(ReadFileToString(saveDir + L"\\empty.bin", &readZero));
+        CHECK(readZero.empty());
+
+        std::string readBig;
+        CHECK(ReadFileToString(saveDir + L"\\sub\\deep\\big.bin", &readBig));
+        CHECK(readBig == bigPayload);
+        CHECK(GetFileAttributesW((saveDir + L"\\sub\\deep\\big.bin.localsend.part").c_str()) ==
+              INVALID_FILE_ATTRIBUTES);
+
+        {
+            std::lock_guard<std::mutex> lock(cbMu);
+            CHECK(completeCount == 1);
+            CHECK(savedPaths.size() == 2);
+            CHECK(progressCount > 0);
+            CHECK(failCount == 0);
+        }
+
+        // Batch 2: SHA-256 mismatch -> 422 and removes .localsend.part
+        LocalSendCore::FileEntry fBadSha;
+        fBadSha.id = "badsha";
+        fBadSha.fileName = "corrupt.bin";
+        fBadSha.fileType = "application/octet-stream";
+        fBadSha.size = 11;
+        fBadSha.sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
+
+        const SimpleHttpResp prep2Resp = DoPostJson(
+            port, "/api/localsend/v2/prepare-upload",
+            LocalSendCore::BuildPrepareUploadJson(sender, {fBadSha}));
+        CHECK(prep2Resp.status == 200);
+        LocalSendCore::PrepareUploadResponse prep2;
+        CHECK(LocalSendCore::ParsePrepareUploadResponse(prep2Resp.body, &prep2));
+        const std::string badShaReq =
+            "POST /api/localsend/v2/upload?sessionId=" + prep2.sessionId +
+            "&fileId=badsha&token=" + prep2.fileTokens[0].second + " HTTP/1.1\r\n"
+            "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+            "Content-Length: 11\r\n"
+            "Connection: close\r\n\r\nhello world";
+        CHECK(DoRawHttp(port, badShaReq).status == 422);
+        CHECK(GetFileAttributesW((saveDir + L"\\corrupt.bin.localsend.part").c_str()) ==
+              INVALID_FILE_ATTRIBUTES);
+        CHECK(GetFileAttributesW((saveDir + L"\\corrupt.bin").c_str()) ==
+              INVALID_FILE_ATTRIBUTES);
+        CHECK(!server.HasActiveSession());
+        {
+            std::lock_guard<std::mutex> lock(cbMu);
+            CHECK(failCount == 1);
+        }
+
+        // Subsequent prepare-upload succeeds immediately
+        const SimpleHttpResp prep3Resp = DoPostJson(
+            port, "/api/localsend/v2/prepare-upload",
+            LocalSendCore::BuildPrepareUploadJson(sender, {fZero}));
+        CHECK(prep3Resp.status == 200);
+        server.CancelActiveSession();
+
+        server.Stop();
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    RemoveDirRecursive(saveDir);
+    WSACleanup();
+    return ok;
+}
+
+bool TestHttpServerCancelAndDisconnectCleanup() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    const uint16_t basePort = FindUnusedPortRange(45700, 12);
+    std::wstring saveDir = MakeTempDir(L"cancel_disc");
+    if (basePort == 0 || saveDir.empty()) {
+        RemoveDirRecursive(saveDir);
+        WSACleanup();
+        return false;
+    }
+
+    auto checkImpl = [&]() -> bool {
+        LocalSendCore::ServerConfig cfg;
+        cfg.preferredPort = basePort;
+        cfg.encryption = false;
+        cfg.quickSave = true;
+        cfg.saveFolder = saveDir;
+        cfg.getSelfInfo = [basePort]() { return MakeTestPeer("Self", "self-fp", basePort); };
+
+        LocalSendCore::HttpServer server;
+        CHECK(server.Start(cfg, {}));
+        const uint16_t port = server.BoundPort();
+
+        const auto sender = MakeTestPeer("Sender", "sender-fp", 53317);
+        LocalSendCore::FileEntry fLarge;
+        fLarge.id = "l1";
+        fLarge.fileName = "partial.bin";
+        fLarge.fileType = "application/octet-stream";
+        fLarge.size = 200 * 1024;
+        const std::string prepJson = LocalSendCore::BuildPrepareUploadJson(sender, {fLarge});
+        const std::wstring partPath = saveDir + L"\\partial.bin.localsend.part";
+
+        // Part A: TCP drop mid-upload deletes .part and resets session
+        {
+            const SimpleHttpResp prepResp = DoPostJson(port, "/api/localsend/v2/prepare-upload", prepJson);
+            CHECK(prepResp.status == 200);
+            LocalSendCore::PrepareUploadResponse prep;
+            CHECK(LocalSendCore::ParsePrepareUploadResponse(prepResp.body, &prep));
+
+            SOCKET s = ConnectLoopbackTcp(port);
+            CHECK(s != INVALID_SOCKET);
+            std::string req =
+                "POST /api/localsend/v2/upload?sessionId=" + prep.sessionId +
+                "&fileId=l1&token=" + prep.fileTokens[0].second + " HTTP/1.1\r\n"
+                "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                "Content-Length: 204800\r\n"
+                "Connection: close\r\n\r\n" + std::string(10240, 'A');
+            CHECK(SendRawAll(s, req));
+            CHECK(WaitForFileExists(partPath, 2000));
+
+            linger lg{1, 0};
+            setsockopt(s, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg), sizeof(lg));
+            closesocket(s);
+
+            CHECK(WaitForFileDeleted(partPath, 2000));
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+            while (server.HasActiveSession() && std::chrono::steady_clock::now() < deadline) {
+                Sleep(10);
+            }
+            CHECK(!server.HasActiveSession());
+        }
+
+        // Part B: POST /cancel mid-upload deletes .part, clears HasActiveSession(), allows immediate next prepare
+        {
+            const SimpleHttpResp prepResp = DoPostJson(port, "/api/localsend/v2/prepare-upload", prepJson);
+            CHECK(prepResp.status == 200);
+            LocalSendCore::PrepareUploadResponse prep;
+            CHECK(LocalSendCore::ParsePrepareUploadResponse(prepResp.body, &prep));
+
+            SOCKET s = ConnectLoopbackTcp(port);
+            CHECK(s != INVALID_SOCKET);
+            std::string req =
+                "POST /api/localsend/v2/upload?sessionId=" + prep.sessionId +
+                "&fileId=l1&token=" + prep.fileTokens[0].second + " HTTP/1.1\r\n"
+                "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                "Content-Length: 204800\r\n"
+                "Connection: close\r\n\r\n" + std::string(10240, 'B');
+            CHECK(SendRawAll(s, req));
+            CHECK(WaitForFileExists(partPath, 2000));
+
+            const SimpleHttpResp cancelResp = DoPostJson(
+                port, "/api/localsend/v2/cancel?sessionId=" + prep.sessionId, "");
+            CHECK(cancelResp.status == 200);
+            CHECK(GetFileAttributesW(partPath.c_str()) == INVALID_FILE_ATTRIBUTES);
+            CHECK(!server.HasActiveSession());
+
+            closesocket(s);
+
+            // Immediate subsequent prepare-upload succeeds (no stuck 409)
+            const SimpleHttpResp nextResp = DoPostJson(port, "/api/localsend/v2/prepare-upload", prepJson);
+            CHECK(nextResp.status == 200);
+            server.CancelActiveSession();
+            CHECK(!server.HasActiveSession());
+        }
+
+        server.Stop();
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    RemoveDirRecursive(saveDir);
+    WSACleanup();
+    return ok;
+}
+
+bool TestHttpServerHttpsSmoke() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+
+    const uint16_t basePort = FindUnusedPortRange(45800, 12);
+    std::wstring tempDir = MakeTempDir(L"https_srv");
+    if (basePort == 0 || tempDir.empty()) {
+        RemoveDirRecursive(tempDir);
+        WSACleanup();
+        return false;
+    }
+
+    auto checkImpl = [&]() -> bool {
+        LocalSendCore::CertIdentity cert;
+        CHECK(cert.Initialize(tempDir, true) && cert.CertContext() != nullptr);
+
+        LocalSendCore::ServerConfig cfg;
+        cfg.preferredPort = basePort;
+        cfg.encryption = true;
+        cfg.cert = cert.CertContext();
+        cfg.getSelfInfo = [&]() {
+            LocalSendCore::PeerInfo p = MakeTestPeer("TlsServer", cert.Fingerprint(), basePort);
+            p.protocol = "https";
+            return p;
+        };
+
+        LocalSendCore::HttpServer server;
+        CHECK(server.Start(cfg, {}));
+        const uint16_t port = server.BoundPort();
+
+        bool clientOk = false;
+        HINTERNET hSession = WinHttpOpen(L"LocalSendTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        HINTERNET hConnect = hSession ? WinHttpConnect(hSession, L"127.0.0.1", port, 0) : nullptr;
+        HINTERNET hRequest = hConnect ? WinHttpOpenRequest(hConnect, L"POST", L"/api/localsend/v2/register",
+                                                           nullptr, WINHTTP_NO_REFERER,
+                                                           WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                           WINHTTP_FLAG_SECURE) : nullptr;
+        if (hRequest) {
+            WinHttpSetTimeouts(hSession, 5000, 5000, 5000, 5000);
+            DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                             SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+            WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
+            const std::string body = LocalSendCore::BuildAnnouncementJson(
+                MakeTestPeer("TlsClient", "client-fp", 53317), true);
+            if (WinHttpSendRequest(hRequest, L"Content-Type: application/json\r\n", DWORD(-1),
+                                   const_cast<char*>(body.data()), DWORD(body.size()),
+                                   DWORD(body.size()), 0) &&
+                WinHttpReceiveResponse(hRequest, nullptr) &&
+                LocalSendCore::VerifyWinHttpServerCertFingerprint(hRequest, cert.Fingerprint())) {
+                DWORD status = 0;
+                DWORD statusSz = sizeof(status);
+                WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSz, WINHTTP_NO_HEADER_INDEX);
+                std::string respBody;
+                char tmp[1024];
+                DWORD got = 0;
+                while (WinHttpReadData(hRequest, tmp, sizeof(tmp), &got) && got > 0) {
+                    respBody.append(tmp, got);
+                    got = 0;
+                }
+                LocalSendCore::PeerInfo selfOut;
+                clientOk = (status == 200) &&
+                           LocalSendCore::ParseAnnouncementJson(respBody, &selfOut) &&
+                           selfOut.alias == "TlsServer";
+            }
+        }
+        if (hRequest) WinHttpCloseHandle(hRequest);
+        if (hConnect) WinHttpCloseHandle(hConnect);
+        if (hSession) WinHttpCloseHandle(hSession);
+
+        server.Stop();
+        cert.Shutdown();
+        CHECK(clientOk);
+        return true;
+    };
+
+    const bool ok = checkImpl();
+    RemoveDirRecursive(tempDir);
+    WSACleanup();
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -868,6 +1784,12 @@ int main() {
     RunTest("Sha256AndRandomHex", TestSha256AndRandomHex);
     RunTest("CertIdentityPersistence", TestCertIdentityPersistence);
     RunTest("SchannelWinHttpLoopback128KB", TestSchannelWinHttpLoopback128KB);
+    RunTest("HttpServerPortFallbackAndExhaustion", TestHttpServerPortFallbackAndExhaustion);
+    RunTest("HttpServerRegisterAndSmuggling", TestHttpServerRegisterAndSmuggling);
+    RunTest("HttpServerPrepareUploadPolicies", TestHttpServerPrepareUploadPolicies);
+    RunTest("HttpServerUploadFlows", TestHttpServerUploadFlows);
+    RunTest("HttpServerCancelAndDisconnectCleanup", TestHttpServerCancelAndDisconnectCleanup);
+    RunTest("HttpServerHttpsSmoke", TestHttpServerHttpsSmoke);
 
     std::cout << g_passed << "/" << (g_passed + g_failed) << " passed\n";
     return g_failed == 0 ? 0 : 1;

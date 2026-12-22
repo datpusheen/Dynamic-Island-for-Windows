@@ -2186,10 +2186,15 @@ inline bool RemainingMsPositive(std::chrono::steady_clock::time_point deadline, 
     return true;
 }
 
-inline int WaitSocketReady(SOCKET sock, bool forWrite, std::chrono::steady_clock::time_point deadline) {
+inline int WaitSocketReady(SOCKET sock,
+                            bool forWrite,
+                            std::chrono::steady_clock::time_point deadline,
+                            const std::atomic<bool>* cancelFlag = nullptr) {
     for (;;) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return -1;
         int remMs = 0;
         if (!RemainingMsPositive(deadline, &remMs)) return 0;
+        if (cancelFlag && remMs > 50) remMs = 50;
         fd_set fds{};
         FD_ZERO(&fds);
         FD_SET(sock, &fds);
@@ -2201,6 +2206,7 @@ inline int WaitSocketReady(SOCKET sock, bool forWrite, std::chrono::steady_clock
             if (WSAGetLastError() == WSAEINTR) continue;
             return -1;
         }
+        if (r == 0 && cancelFlag) continue;
         return r;
     }
 }
@@ -2208,10 +2214,11 @@ inline int WaitSocketReady(SOCKET sock, bool forWrite, std::chrono::steady_clock
 inline bool SendAllRaw(SOCKET sock,
                        const uint8_t* data,
                        size_t len,
-                       std::chrono::steady_clock::time_point deadline) {
+                       std::chrono::steady_clock::time_point deadline,
+                       const std::atomic<bool>* cancelFlag = nullptr) {
     size_t sent = 0;
     while (sent < len) {
-        const int ready = WaitSocketReady(sock, true, deadline);
+        const int ready = WaitSocketReady(sock, true, deadline, cancelFlag);
         if (ready <= 0) return false;
         const int chunk = static_cast<int>(std::min<size_t>(len - sent, 65536));
         const int n = send(sock, reinterpret_cast<const char*>(data + sent), chunk, 0);
@@ -2228,9 +2235,10 @@ inline bool SendAllRaw(SOCKET sock,
 inline int RecvSomeRaw(SOCKET sock,
                        uint8_t* out,
                        int cap,
-                       std::chrono::steady_clock::time_point deadline) {
+                       std::chrono::steady_clock::time_point deadline,
+                       const std::atomic<bool>* cancelFlag = nullptr) {
     for (;;) {
-        const int ready = WaitSocketReady(sock, false, deadline);
+        const int ready = WaitSocketReady(sock, false, deadline, cancelFlag);
         if (ready <= 0) return -1;
         const int n = recv(sock, reinterpret_cast<char*>(out), cap, 0);
         if (n < 0 && WSAGetLastError() == WSAEINTR) continue;
@@ -2651,6 +2659,8 @@ class SchannelSession {
     SchannelSession& operator=(const SchannelSession&) = delete;
 
     // Borrows sock and cert; caller retains ownership of both.
+    void SetCancelFlag(const std::atomic<bool>* flag) { cancelFlag_ = flag; }
+
     bool AcceptHandshake(SOCKET sock, PCCERT_CONTEXT cert, int timeoutMs) {
         Shutdown();
         if (sock == INVALID_SOCKET || !cert) return false;
@@ -2792,7 +2802,7 @@ class SchannelSession {
 
             if (needMoreBytes) {
                 if (encBuf_.size() >= kMaxEncBufBytes) return -1;
-                const int n = detail::RecvSomeRaw(sock_, recvTmp, int(sizeof(recvTmp)), deadline);
+                const int n = detail::RecvSomeRaw(sock_, recvTmp, int(sizeof(recvTmp)), deadline, cancelFlag_);
                 if (n < 0) return -1;
                 if (n == 0) {
                     if (!encBuf_.empty()) return -1;
@@ -2838,7 +2848,7 @@ class SchannelSession {
             }
             const size_t wireLen =
                 size_t(buffers[0].cbBuffer) + size_t(buffers[1].cbBuffer) + size_t(buffers[2].cbBuffer);
-            if (!detail::SendAllRaw(sock_, record.data(), wireLen, deadline)) {
+            if (!detail::SendAllRaw(sock_, record.data(), wireLen, deadline, cancelFlag_)) {
                 return false;
             }
             offset += chunk;
@@ -2847,7 +2857,8 @@ class SchannelSession {
     }
 
     void Shutdown() {
-        if (connected_ && haveCtx_ && sock_ != INVALID_SOCKET && !eof_) {
+        const bool cancelled = cancelFlag_ && cancelFlag_->load(std::memory_order_acquire);
+        if (!cancelled && connected_ && haveCtx_ && sock_ != INVALID_SOCKET && !eof_) {
             DWORD shutType = SCHANNEL_SHUTDOWN;
             SecBuffer ctrlBuf{sizeof(shutType), SECBUFFER_TOKEN, &shutType};
             SecBufferDesc ctrlDesc{SECBUFFER_VERSION, 1, &ctrlBuf};
@@ -2917,7 +2928,7 @@ class SchannelSession {
         for (;;) {
             if (needRecv) {
                 if (encBuf_.size() >= kMaxHandshakeBytes) return false;
-                const int n = detail::RecvSomeRaw(sock_, recvTmp, int(sizeof(recvTmp)), deadline);
+                const int n = detail::RecvSomeRaw(sock_, recvTmp, int(sizeof(recvTmp)), deadline, cancelFlag_);
                 if (n <= 0) return false;
                 encBuf_.insert(encBuf_.end(), recvTmp, recvTmp + n);
                 needRecv = false;
@@ -2948,7 +2959,7 @@ class SchannelSession {
 
             if (outBuf.pvBuffer && outBuf.cbBuffer > 0) {
                 const bool sent = detail::SendAllRaw(sock_, static_cast<const uint8_t*>(outBuf.pvBuffer),
-                                                     outBuf.cbBuffer, deadline);
+                                                     outBuf.cbBuffer, deadline, cancelFlag_);
                 FreeContextBuffer(outBuf.pvBuffer);
                 if (!sent) return false;
             } else if (outBuf.pvBuffer) {
@@ -2981,6 +2992,7 @@ class SchannelSession {
 
     SOCKET sock_ = INVALID_SOCKET;
     int timeoutMs_ = 10000;
+    const std::atomic<bool>* cancelFlag_ = nullptr;
     CredHandle cred_{};
     CtxtHandle ctx_{};
     SecPkgContext_StreamSizes streamSizes_{};
@@ -3005,6 +3017,1480 @@ inline bool VerifyWinHttpServerCertFingerprint(HINTERNET hRequest, std::string_v
     if (actual.size() != 64) return false;
     return actual == detail::ToLowerAscii(expectedHex);
 }
+
+namespace detail {
+
+inline bool ConstantTimeEqual(std::string_view a, std::string_view b) {
+    const size_t maxLen = std::max(a.size(), b.size());
+    unsigned char diff = static_cast<unsigned char>(a.size() ^ b.size());
+    for (size_t i = 0; i < maxLen; ++i) {
+        const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0;
+        const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0;
+        diff |= static_cast<unsigned char>(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+inline bool IsTextPlainMime(std::string_view mime) {
+    const std::string lower = ToLowerAscii(TrimOws(mime));
+    return lower == "text/plain" || lower.starts_with("text/plain;");
+}
+
+inline bool IsTextOnlyPrepare(const std::vector<FileEntry>& files) {
+    return files.size() == 1 && IsTextPlainMime(files[0].fileType) && !files[0].preview.empty();
+}
+
+inline std::wstring NormalizeSaveRoot(std::wstring root) {
+    for (wchar_t& ch : root) {
+        if (ch == L'/') ch = L'\\';
+    }
+    while (root.size() > 3 && root.back() == L'\\') {
+        root.pop_back();
+    }
+    return root;
+}
+
+inline std::wstring ToLowerWideAscii(std::wstring s) {
+    for (wchar_t& ch : s) {
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    return s;
+}
+
+inline std::wstring ResolveUniqueFilePathAvoiding(const std::wstring& saveRoot,
+                                                  const std::wstring& sanitizedRelPath,
+                                                  std::set<std::wstring>* reservedLower) {
+    std::wstring candidate = ResolveUniqueFilePath(saveRoot, sanitizedRelPath);
+    if (!reservedLower) return candidate;
+
+    auto isTaken = [&](const std::wstring& p) {
+        return reservedLower->count(ToLowerWideAscii(p)) != 0 ||
+               GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+    };
+
+    if (reservedLower->count(ToLowerWideAscii(candidate)) != 0) {
+        const size_t slash = candidate.find_last_of(L'\\');
+        const std::wstring dirPrefix = (slash == std::wstring::npos) ? L"" : candidate.substr(0, slash + 1);
+        const std::wstring fileName = (slash == std::wstring::npos) ? candidate : candidate.substr(slash + 1);
+        const size_t dot = fileName.find_last_of(L'.');
+        const bool hasExt = (dot != std::wstring::npos && dot > 0);
+        const std::wstring stem = hasExt ? fileName.substr(0, dot) : fileName;
+        const std::wstring ext = hasExt ? fileName.substr(dot) : L"";
+        for (uint32_t n = 1;; ++n) {
+            std::wstring nextPath = dirPrefix + stem + L" (" + std::to_wstring(n) + L")" + ext;
+            if (!isTaken(nextPath)) {
+                candidate = std::move(nextPath);
+                break;
+            }
+        }
+    }
+    reservedLower->insert(ToLowerWideAscii(candidate));
+    return candidate;
+}
+
+inline std::wstring ParentDirOf(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return std::wstring();
+    if (slash == 2 && path.size() >= 3 && path[1] == L':') {
+        return path.substr(0, 3);
+    }
+    return path.substr(0, slash);
+}
+
+inline std::string FormatPeerIpv4(const sockaddr_in& addr) {
+    const auto* b = reinterpret_cast<const uint8_t*>(&addr.sin_addr.s_addr);
+    char buf[32] = {};
+    snprintf(buf, sizeof(buf), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    return buf;
+}
+
+inline bool WriteFileAllExact(HANDLE hFile, const uint8_t* data, size_t len) {
+    size_t offset = 0;
+    while (offset < len) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, 0x40000000u));
+        DWORD written = 0;
+        if (!WriteFile(hFile, data + offset, chunk, &written, nullptr) || written != chunk) {
+            return false;
+        }
+        offset += written;
+    }
+    return true;
+}
+
+}  // namespace detail
+
+struct ServerConfig {
+    uint16_t preferredPort = kDefaultPort;
+    bool encryption = true;
+    bool quickSave = false;
+    std::string pin;
+    std::wstring saveFolder;
+    PCCERT_CONTEXT cert = nullptr;
+    std::function<PeerInfo()> getSelfInfo;
+};
+
+struct ServerCallbacks {
+    std::function<void(const PeerInfo&)> onPeerRegistered;
+    std::function<bool()> isBusyOrBlockedForPrompt;
+    std::function<bool()> isSessionBusy;
+    std::function<void(const std::string& sessionId, const PeerInfo& sender, const std::vector<FileEntry>& files)> onIncomingPrompt;
+    std::function<void(const std::string& sessionId, const PeerInfo& sender, const std::wstring& fileName, int fileIndex, int fileCount, uint64_t done, uint64_t total, double speedBps)> onReceiveProgress;
+    std::function<void(const std::string& sessionId, const PeerInfo& sender, const std::vector<std::wstring>& savedPaths, const std::wstring& textPayload)> onReceiveComplete;
+    std::function<void(const std::string& sessionId, const std::wstring& reason)> onReceiveFailed;
+};
+
+class HttpServer {
+   public:
+    HttpServer() = default;
+    ~HttpServer() { Stop(); }
+    HttpServer(const HttpServer&) = delete;
+    HttpServer& operator=(const HttpServer&) = delete;
+
+    bool Start(const ServerConfig& cfg, ServerCallbacks cb) {
+        Stop();
+        if (cfg.encryption && !cfg.cert) {
+            return false;
+        }
+
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            return false;
+        }
+
+        SOCKET boundSock = INVALID_SOCKET;
+        uint16_t chosenPort = 0;
+        for (uint32_t offset = 0; offset <= kPortFallbackCount; ++offset) {
+            const uint32_t candidate = uint32_t(cfg.preferredPort) + offset;
+            if (candidate == 0 || candidate > 65535u) continue;
+
+            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s == INVALID_SOCKET) {
+                WSACleanup();
+                return false;
+            }
+            BOOL exclusive = TRUE;
+            setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                       reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            addr.sin_port = htons(static_cast<uint16_t>(candidate));
+
+            if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                if (listen(s, 16) != 0) {
+                    closesocket(s);
+                    WSACleanup();
+                    return false;
+                }
+                boundSock = s;
+                chosenPort = static_cast<uint16_t>(candidate);
+                break;
+            }
+
+            const int err = WSAGetLastError();
+            closesocket(s);
+            if (err != WSAEADDRINUSE && err != WSAEACCES) {
+                WSACleanup();
+                return false;
+            }
+        }
+
+        if (boundSock == INVALID_SOCKET || chosenPort == 0) {
+            WSACleanup();
+            boundPort_.store(0, std::memory_order_release);
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            config_ = cfg;
+            callbacks_ = std::move(cb);
+            listenSock_ = boundSock;
+            boundPort_.store(chosenPort, std::memory_order_release);
+            stopping_.store(false, std::memory_order_release);
+            running_ = true;
+            wsaStarted_ = true;
+        }
+
+        acceptThread_ = std::thread([this, boundSock]() { AcceptLoop(boundSock); });
+        return true;
+    }
+
+    void Stop() {
+        SOCKET sockToClose = INVALID_SOCKET;
+        std::thread acceptToJoin;
+        std::vector<ActiveWorker> workersToJoin;
+        bool needWsaCleanup = false;
+        std::string failSessionId;
+        std::wstring failReason;
+        std::function<void(const std::string&, const std::wstring&)> failCb;
+        std::vector<std::wstring> partsToDelete;
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopping_.store(true, std::memory_order_release);
+            if (!running_ && !acceptThread_.joinable() && workers_.empty() &&
+                !activeSession_ && !wsaStarted_) {
+                return;
+            }
+            running_ = false;
+            boundPort_.store(0, std::memory_order_release);
+            sockToClose = listenSock_;
+            listenSock_ = INVALID_SOCKET;
+            acceptToJoin = std::move(acceptThread_);
+            needWsaCleanup = wsaStarted_;
+            wsaStarted_ = false;
+
+            if (activeSession_) {
+                activeSession_->cancelled = true;
+                if (activeSession_->failReason.empty()) {
+                    activeSession_->failReason = L"Server stopped.";
+                }
+            }
+            for (auto& w : workers_) {
+                AbortConnectionLocked(w.conn);
+            }
+            promptCv_.notify_all();
+            sessionCv_.notify_all();
+        }
+
+        // Join acceptThread_ before closesocket(sockToClose) so accept()/select() never
+        // races with closesocket() (which raises STATUS_INVALID_HANDLE on Windows).
+        if (acceptToJoin.joinable()) {
+            acceptToJoin.join();
+        }
+        if (sockToClose != INVALID_SOCKET) {
+            closesocket(sockToClose);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            workersToJoin = std::move(workers_);
+            workers_.clear();
+        }
+        for (auto& w : workersToJoin) {
+            if (w.thread.joinable()) {
+                w.thread.join();
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (activeSession_) {
+                for (const auto& f : activeSession_->files) {
+                    if (!f.completed && !f.deletedPart && !f.partPath.empty()) {
+                        partsToDelete.push_back(f.partPath);
+                    }
+                }
+                if (!activeSession_->failedNotified && !activeSession_->completed) {
+                    activeSession_->failedNotified = true;
+                    failSessionId = activeSession_->sessionId;
+                    failReason = activeSession_->failReason.empty()
+                                     ? L"Server stopped."
+                                     : activeSession_->failReason;
+                    failCb = callbacks_.onReceiveFailed;
+                }
+                activeSession_.reset();
+            }
+            sessionCv_.notify_all();
+        }
+
+        for (const auto& p : partsToDelete) {
+            DeleteFileW(p.c_str());
+        }
+        if (failCb && !failSessionId.empty()) {
+            failCb(failSessionId, failReason);
+        }
+        if (needWsaCleanup) {
+            WSACleanup();
+        }
+    }
+
+    void UpdateConfig(const ServerConfig& cfg) {
+        std::lock_guard<std::mutex> lock(mu_);
+        config_ = cfg;
+    }
+
+    uint16_t BoundPort() const {
+        return boundPort_.load(std::memory_order_acquire);
+    }
+
+    bool RespondToPrompt(const std::string& sessionId, bool accepted) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!activeSession_ || activeSession_->sessionId != sessionId ||
+            !activeSession_->waitingPrompt || activeSession_->cancelled ||
+            activeSession_->promptDecided) {
+            return false;
+        }
+        activeSession_->promptDecided = true;
+        activeSession_->promptAccepted = accepted;
+        activeSession_->waitingPrompt = false;
+        promptCv_.notify_all();
+        return true;
+    }
+
+    void CancelActiveSession() {
+        std::string sid;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!activeSession_) return;
+            sid = activeSession_->sessionId;
+        }
+        CancelSessionInternal(sid, L"Transfer cancelled.");
+    }
+
+    bool HasActiveSession() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return activeSession_ != nullptr;
+    }
+
+   private:
+    static constexpr uint32_t kPortFallbackCount = 10;
+    static constexpr size_t kMaxConcurrentWorkers = 8;
+    static constexpr size_t kMaxHttpHeadBytes = 64 * 1024;
+    static constexpr int kHandshakeTimeoutMs = 10000;
+    static constexpr int kHeaderReadTimeoutMs = 15000;
+    static constexpr int kBodyReadTimeoutMs = 30000;
+    static constexpr int kResponseWriteTimeoutMs = 15000;
+    static constexpr int kPromptTimeoutSeconds = 60;
+
+    struct ConnectionState {
+        std::mutex mu;
+        SOCKET sock = INVALID_SOCKET;
+        std::string boundSessionId;
+        std::atomic<bool> abortFlag{false};
+        std::atomic<bool> finished{false};
+    };
+
+    struct ActiveWorker {
+        std::shared_ptr<ConnectionState> conn;
+        std::thread thread;
+    };
+
+    struct ActiveFile {
+        std::string id;
+        std::string fileName;
+        std::wstring fileNameWide;
+        std::wstring destPath;
+        std::wstring partPath;
+        std::string expectedSha256;
+        std::string token;
+        uint64_t expectedSize = 0;
+        int fileIndex = 0;
+        bool started = false;
+        bool completed = false;
+        bool deletedPart = false;
+    };
+
+    struct ActiveSession {
+        std::string sessionId;
+        PeerInfo sender;
+        std::vector<ActiveFile> files;
+        std::unordered_map<std::string, size_t> fileIndexById;
+        bool isTextOnly = false;
+        std::wstring textPayload;
+        bool waitingPrompt = false;
+        bool promptDecided = false;
+        bool promptAccepted = false;
+        bool cancelled = false;
+        bool completed = false;
+        bool failedNotified = false;
+        int inFlightUploads = 0;
+        std::wstring failReason;
+        std::vector<std::wstring> savedPaths;
+    };
+
+    struct ConnectionStream {
+        SOCKET sock = INVALID_SOCKET;
+        bool useTls = false;
+        SchannelSession tls;
+        std::shared_ptr<ConnectionState> conn;
+
+        int Read(uint8_t* out, int cap, int timeoutMs) {
+            if (useTls) {
+                return tls.Read(out, cap);
+            }
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+            return detail::RecvSomeRaw(sock, out, cap, deadline, &conn->abortFlag);
+        }
+
+        bool WriteAll(const uint8_t* data, size_t len, int timeoutMs) {
+            if (len == 0) return true;
+            if (useTls) {
+                return tls.WriteAll(data, len);
+            }
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+            return detail::SendAllRaw(sock, data, len, deadline, &conn->abortFlag);
+        }
+
+        bool WriteString(std::string_view s, int timeoutMs = kResponseWriteTimeoutMs) {
+            return WriteAll(reinterpret_cast<const uint8_t*>(s.data()), s.size(), timeoutMs);
+        }
+    };
+
+    // Caller must hold mu_.
+    static void AbortConnectionLocked(const std::shared_ptr<ConnectionState>& conn) {
+        if (!conn) return;
+        conn->abortFlag.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> cLock(conn->mu);
+        if (conn->sock != INVALID_SOCKET) {
+            shutdown(conn->sock, SD_BOTH);
+        }
+    }
+
+    // Caller must hold mu_.
+    void AbortSessionConnectionsLocked(const std::string& sessionId) {
+        for (auto& w : workers_) {
+            bool matches = false;
+            {
+                std::lock_guard<std::mutex> cLock(w.conn->mu);
+                matches = (w.conn->boundSessionId == sessionId);
+            }
+            if (matches) {
+                w.conn->abortFlag.store(true, std::memory_order_release);
+                std::lock_guard<std::mutex> cLock(w.conn->mu);
+                if (w.conn->sock != INVALID_SOCKET) {
+                    shutdown(w.conn->sock, SD_BOTH);
+                }
+            }
+        }
+    }
+
+    static bool SendHttpResponse(ConnectionStream* stream,
+                                 int statusCode,
+                                 std::string_view reason,
+                                 std::string_view contentType = "",
+                                 std::string_view body = "") {
+        std::string hdr = "HTTP/1.1 " + std::to_string(statusCode) + " " + std::string(reason) + "\r\n";
+        if (statusCode != 204) {
+            if (!body.empty() && !contentType.empty()) {
+                hdr += "Content-Type: " + std::string(contentType) + "\r\n";
+            }
+            hdr += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        }
+        hdr += "Connection: close\r\n\r\n";
+        if (!stream->WriteString(hdr)) return false;
+        if (statusCode != 204 && !body.empty()) {
+            return stream->WriteString(body);
+        }
+        return true;
+    }
+
+    void CancelSessionInternal(const std::string& sessionId, const std::wstring& reason) {
+        std::shared_ptr<ActiveSession> target;
+        std::vector<std::wstring> partsToDelete;
+        bool shouldNotifyFail = false;
+        std::function<void(const std::string&, const std::wstring&)> failCb;
+        std::wstring finalReason;
+
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            if (!activeSession_ || activeSession_->sessionId != sessionId) {
+                return;
+            }
+            target = activeSession_;
+            target->cancelled = true;
+            if (target->failReason.empty()) {
+                target->failReason = reason;
+            }
+            AbortSessionConnectionsLocked(sessionId);
+            promptCv_.notify_all();
+
+            const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            sessionCv_.wait_until(lock, waitDeadline, [&]() {
+                return activeSession_.get() != target.get() ||
+                       (target->inFlightUploads == 0 && !target->waitingPrompt);
+            });
+
+            if (activeSession_.get() == target.get() &&
+                target->inFlightUploads == 0 && !target->waitingPrompt) {
+                for (const auto& f : target->files) {
+                    if (!f.completed && !f.deletedPart && !f.partPath.empty()) {
+                        partsToDelete.push_back(f.partPath);
+                    }
+                }
+                if (!target->failedNotified && !target->completed) {
+                    target->failedNotified = true;
+                    shouldNotifyFail = true;
+                    finalReason = target->failReason;
+                    failCb = callbacks_.onReceiveFailed;
+                }
+                activeSession_.reset();
+                sessionCv_.notify_all();
+            }
+        }
+
+        for (const auto& p : partsToDelete) {
+            DeleteFileW(p.c_str());
+        }
+        if (shouldNotifyFail && failCb) {
+            failCb(sessionId, finalReason);
+        }
+    }
+
+    void AcceptLoop(SOCKET listenSock) {
+        for (;;) {
+            if (stopping_.load(std::memory_order_acquire)) break;
+            fd_set readFds{};
+            FD_ZERO(&readFds);
+            FD_SET(listenSock, &readFds);
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 50 * 1000;
+            const int ready = select(0, &readFds, nullptr, nullptr, &tv);
+            if (stopping_.load(std::memory_order_acquire)) break;
+            if (ready == 0) continue;
+            if (ready < 0) {
+                if (WSAGetLastError() == WSAEINTR) continue;
+                break;
+            }
+
+            sockaddr_in peerAddr{};
+            int peerLen = sizeof(peerAddr);
+            SOCKET clientSock = accept(listenSock, reinterpret_cast<sockaddr*>(&peerAddr), &peerLen);
+            if (clientSock == INVALID_SOCKET) {
+                if (stopping_.load(std::memory_order_acquire)) break;
+                const int err = WSAGetLastError();
+                if (err == WSAEINTR) continue;
+                break;
+            }
+
+            BOOL nodelay = TRUE;
+            setsockopt(clientSock, IPPROTO_TCP, TCP_NODELAY,
+                       reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
+            std::vector<ActiveWorker> finishedWorkers;
+            bool rejected = false;
+            bool rejectPlain503 = false;
+            bool stopNow = false;
+            std::shared_ptr<ConnectionState> conn;
+
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                auto it = workers_.begin();
+                while (it != workers_.end()) {
+                    if (it->conn->finished.load(std::memory_order_acquire)) {
+                        finishedWorkers.push_back(std::move(*it));
+                        it = workers_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+
+                if (!running_ || stopping_.load(std::memory_order_acquire)) {
+                    stopNow = true;
+                } else if (workers_.size() >= kMaxConcurrentWorkers) {
+                    rejected = true;
+                    rejectPlain503 = !config_.encryption;
+                } else {
+                    conn = std::make_shared<ConnectionState>();
+                    conn->sock = clientSock;
+                    const std::string peerIp = detail::FormatPeerIpv4(peerAddr);
+                    ActiveWorker worker;
+                    worker.conn = conn;
+                    worker.thread = std::thread([this, conn, peerIp]() {
+                        HandleConnection(conn, peerIp);
+                    });
+                    workers_.push_back(std::move(worker));
+                }
+            }
+
+            for (auto& fw : finishedWorkers) {
+                if (fw.thread.joinable()) fw.thread.join();
+            }
+
+            if (stopNow || rejected) {
+                if (rejected && rejectPlain503) {
+                    static constexpr char kBusyResp[] =
+                        "HTTP/1.1 503 Service Unavailable\r\n"
+                        "Content-Length: 0\r\n"
+                        "Connection: close\r\n\r\n";
+                    const auto shortDeadline =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+                    detail::SendAllRaw(clientSock, reinterpret_cast<const uint8_t*>(kBusyResp),
+                                       sizeof(kBusyResp) - 1, shortDeadline);
+                }
+                closesocket(clientSock);
+                if (stopNow) break;
+            }
+        }
+    }
+
+    enum class BodyReadStatus { Ok, TooLarge, ProtocolError, IoError };
+
+    static BodyReadStatus ReadBufferedBody(ConnectionStream* stream,
+                                           const HttpRequestHead& head,
+                                           std::string_view extraBody,
+                                           size_t maxBytes,
+                                           std::string* outBody) {
+        outBody->clear();
+        if (head.hasContentLength) {
+            if (head.contentLength > maxBytes) return BodyReadStatus::TooLarge;
+            if (head.expectContinue) {
+                if (!stream->WriteString("HTTP/1.1 100 Continue\r\n\r\n")) {
+                    return BodyReadStatus::IoError;
+                }
+            }
+            const size_t total = static_cast<size_t>(head.contentLength);
+            outBody->reserve(std::min<size_t>(total, maxBytes));
+            const size_t fromExtra = std::min(extraBody.size(), total);
+            if (fromExtra > 0) {
+                outBody->append(extraBody.data(), fromExtra);
+            }
+            std::vector<uint8_t> buf(std::min<size_t>(kStreamChunkBytes, total - outBody->size()));
+            while (outBody->size() < total) {
+                const size_t need = total - outBody->size();
+                const int want = static_cast<int>(std::min(buf.size(), need));
+                const int n = stream->Read(buf.data(), want, kBodyReadTimeoutMs);
+                if (n <= 0) return BodyReadStatus::IoError;
+                outBody->append(reinterpret_cast<const char*>(buf.data()), static_cast<size_t>(n));
+            }
+            return BodyReadStatus::Ok;
+        }
+
+        if (head.chunked) {
+            if (head.expectContinue) {
+                if (!stream->WriteString("HTTP/1.1 100 Continue\r\n\r\n")) {
+                    return BodyReadStatus::IoError;
+                }
+            }
+            ChunkedBodyDecoder dec;
+            bool tooLarge = false;
+            auto onChunk = [&](const uint8_t* p, size_t n) -> bool {
+                if (outBody->size() + n > maxBytes) {
+                    tooLarge = true;
+                    return false;
+                }
+                outBody->append(reinterpret_cast<const char*>(p), n);
+                return true;
+            };
+
+            auto res = ChunkedBodyDecoder::FeedResult::NeedMore;
+            if (!extraBody.empty()) {
+                res = dec.Feed(reinterpret_cast<const uint8_t*>(extraBody.data()),
+                               extraBody.size(), onChunk);
+            }
+            std::vector<uint8_t> buf(kStreamChunkBytes);
+            while (res == ChunkedBodyDecoder::FeedResult::NeedMore) {
+                const int n = stream->Read(buf.data(), static_cast<int>(buf.size()), kBodyReadTimeoutMs);
+                if (n <= 0) return BodyReadStatus::IoError;
+                res = dec.Feed(buf.data(), static_cast<size_t>(n), onChunk);
+            }
+            if (res == ChunkedBodyDecoder::FeedResult::Done) return BodyReadStatus::Ok;
+            return tooLarge ? BodyReadStatus::TooLarge : BodyReadStatus::ProtocolError;
+        }
+
+        return BodyReadStatus::Ok;
+    }
+
+    void HandleConnection(const std::shared_ptr<ConnectionState>& conn, const std::string& peerIp) {
+        ServerConfig cfg;
+        ServerCallbacks cb;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            cfg = config_;
+            cb = callbacks_;
+        }
+
+        ConnectionStream stream;
+        stream.sock = conn->sock;
+        stream.useTls = cfg.encryption;
+        stream.conn = conn;
+
+        struct ConnGuard {
+            std::shared_ptr<ConnectionState> conn;
+            ConnectionStream* stream;
+            ~ConnGuard() {
+                if (stream->useTls) {
+                    stream->tls.Shutdown();
+                }
+                SOCKET s = INVALID_SOCKET;
+                {
+                    std::lock_guard<std::mutex> cLock(conn->mu);
+                    conn->boundSessionId.clear();
+                    s = conn->sock;
+                    conn->sock = INVALID_SOCKET;
+                }
+                if (s != INVALID_SOCKET) {
+                    closesocket(s);
+                }
+                conn->finished.store(true, std::memory_order_release);
+            }
+        } guard{conn, &stream};
+
+        if (cfg.encryption) {
+            if (!cfg.cert) return;
+            stream.tls.SetCancelFlag(&conn->abortFlag);
+            if (!stream.tls.AcceptHandshake(stream.sock, cfg.cert, kHandshakeTimeoutMs)) {
+                return;
+            }
+        }
+
+        std::string headBuf;
+        headBuf.reserve(4096);
+        size_t headerEnd = std::string::npos;
+        uint8_t tmp[4096];
+        const auto headDeadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(kHeaderReadTimeoutMs);
+        while (headerEnd == std::string::npos) {
+            if (headBuf.size() >= kMaxHttpHeadBytes) {
+                SendHttpResponse(&stream, 400, "Bad Request");
+                return;
+            }
+            int remMs = 0;
+            if (!detail::RemainingMsPositive(headDeadline, &remMs)) {
+                return;
+            }
+            const int n = stream.Read(tmp, static_cast<int>(sizeof(tmp)), remMs);
+            if (n <= 0) return;
+            headBuf.append(reinterpret_cast<const char*>(tmp), static_cast<size_t>(n));
+            headerEnd = headBuf.find("\r\n\r\n");
+        }
+
+        const std::string_view rawHead(headBuf.data(), headerEnd + 4);
+        const std::string_view extraBody(headBuf.data() + headerEnd + 4,
+                                         headBuf.size() - (headerEnd + 4));
+
+        HttpRequestHead head;
+        if (!ParseHttpRequestHead(rawHead, &head)) {
+            SendHttpResponse(&stream, 400, "Bad Request");
+            return;
+        }
+        // RFC 9112 §6.3: reject conflicting Transfer-Encoding: chunked + Content-Length.
+        if (head.chunked && head.hasContentLength) {
+            SendHttpResponse(&stream, 400, "Bad Request");
+            return;
+        }
+
+        const bool knownPath = (head.path == "/api/localsend/v2/register" ||
+                                head.path == "/api/localsend/v2/prepare-upload" ||
+                                head.path == "/api/localsend/v2/upload" ||
+                                head.path == "/api/localsend/v2/cancel");
+        if (!knownPath) {
+            SendHttpResponse(&stream, 404, "Not Found");
+            return;
+        }
+        if (head.method != "POST") {
+            SendHttpResponse(&stream, 405, "Method Not Allowed");
+            return;
+        }
+
+        if (head.path == "/api/localsend/v2/register") {
+            HandleRegister(&stream, head, extraBody, peerIp, cfg, cb);
+        } else if (head.path == "/api/localsend/v2/prepare-upload") {
+            HandlePrepareUpload(&stream, head, extraBody, peerIp, cfg, cb);
+        } else if (head.path == "/api/localsend/v2/upload") {
+            HandleUpload(&stream, conn, head, extraBody, cb);
+        } else if (head.path == "/api/localsend/v2/cancel") {
+            HandleCancel(&stream, head);
+        }
+    }
+
+    void HandleRegister(ConnectionStream* stream,
+                        const HttpRequestHead& head,
+                        std::string_view extraBody,
+                        const std::string& peerIp,
+                        const ServerConfig& cfg,
+                        const ServerCallbacks& cb) {
+        std::string body;
+        const BodyReadStatus st =
+            ReadBufferedBody(stream, head, extraBody, kMaxPrepareJsonBytes, &body);
+        if (st == BodyReadStatus::TooLarge) {
+            SendHttpResponse(stream, 413, "Payload Too Large");
+            return;
+        }
+        if (st == BodyReadStatus::ProtocolError) {
+            SendHttpResponse(stream, 400, "Bad Request");
+            return;
+        }
+        if (st != BodyReadStatus::Ok) return;
+
+        PeerInfo peer;
+        if (!ParseAnnouncementJson(body, &peer, nullptr)) {
+            SendHttpResponse(stream, 400, "Bad Request");
+            return;
+        }
+        peer.ip = peerIp;
+        if (peer.protocol.empty()) {
+            peer.protocol = cfg.encryption ? "https" : "http";
+        }
+        if (cb.onPeerRegistered) {
+            cb.onPeerRegistered(peer);
+        }
+
+        PeerInfo self = cfg.getSelfInfo ? cfg.getSelfInfo() : PeerInfo{};
+        if (self.port == 0) self.port = boundPort_.load(std::memory_order_acquire);
+        if (self.protocol.empty()) self.protocol = cfg.encryption ? "https" : "http";
+        const std::string respJson = BuildAnnouncementJson(self, false);
+        SendHttpResponse(stream, 200, "OK", "application/json; charset=utf-8", respJson);
+    }
+
+    void HandlePrepareUpload(ConnectionStream* stream,
+                             const HttpRequestHead& head,
+                             std::string_view extraBody,
+                             const std::string& peerIp,
+                             const ServerConfig& cfg,
+                             const ServerCallbacks& cb) {
+        if (head.hasContentLength && head.contentLength > kMaxPrepareJsonBytes) {
+            SendHttpResponse(stream, 413, "Payload Too Large");
+            return;
+        }
+
+        if (!cfg.pin.empty()) {
+            const std::string suppliedPin = GetQueryParam(head.query, "pin");
+            if (!detail::ConstantTimeEqual(suppliedPin, cfg.pin)) {
+                SendHttpResponse(stream, 401, "Unauthorized");
+                return;
+            }
+        }
+
+        std::string body;
+        const BodyReadStatus st =
+            ReadBufferedBody(stream, head, extraBody, kMaxPrepareJsonBytes, &body);
+        if (st == BodyReadStatus::TooLarge) {
+            SendHttpResponse(stream, 413, "Payload Too Large");
+            return;
+        }
+        if (st == BodyReadStatus::ProtocolError) {
+            SendHttpResponse(stream, 400, "Bad Request");
+            return;
+        }
+        if (st != BodyReadStatus::Ok) return;
+
+        PrepareUploadRequest req;
+        if (!ParsePrepareUploadRequest(body, &req)) {
+            SendHttpResponse(stream, 400, "Bad Request");
+            return;
+        }
+        req.sender.ip = peerIp;
+        if (req.sender.protocol.empty()) {
+            req.sender.protocol = cfg.encryption ? "https" : "http";
+        }
+
+        if (cb.isSessionBusy && cb.isSessionBusy()) {
+            SendHttpResponse(stream, 409, "Conflict");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (activeSession_) {
+                SendHttpResponse(stream, 409, "Conflict");
+                return;
+            }
+        }
+
+        const bool blockedForPrompt =
+            cb.isBusyOrBlockedForPrompt && cb.isBusyOrBlockedForPrompt();
+        if (blockedForPrompt && !cfg.quickSave) {
+            SendHttpResponse(stream, 403, "Forbidden");
+            return;
+        }
+
+        std::vector<std::wstring> relPaths;
+        if (!ValidatePrepareBatch(req.files, &relPaths)) {
+            SendHttpResponse(stream, 400, "Bad Request");
+            return;
+        }
+
+        const bool isTextOnly = detail::IsTextOnlyPrepare(req.files);
+        if (!isTextOnly && cfg.saveFolder.empty()) {
+            SendHttpResponse(stream, 500, "Internal Server Error");
+            return;
+        }
+
+        const std::string sessionId = RandomHex(16);
+        if (sessionId.empty()) {
+            SendHttpResponse(stream, 500, "Internal Server Error");
+            return;
+        }
+
+        auto session = std::make_shared<ActiveSession>();
+        session->sessionId = sessionId;
+        session->sender = req.sender;
+        session->isTextOnly = isTextOnly;
+        if (isTextOnly) {
+            session->textPayload = SharedJson::FromUtf8(req.files[0].preview);
+        } else {
+            const std::wstring root = detail::NormalizeSaveRoot(cfg.saveFolder);
+            std::set<std::wstring> reservedLower;
+            session->files.reserve(req.files.size());
+            for (size_t i = 0; i < req.files.size(); ++i) {
+                ActiveFile af;
+                af.id = req.files[i].id;
+                af.fileName = req.files[i].fileName;
+                af.fileNameWide = SharedJson::FromUtf8(req.files[i].fileName);
+                af.destPath = detail::ResolveUniqueFilePathAvoiding(root, relPaths[i], &reservedLower);
+                af.partPath = af.destPath + L".localsend.part";
+                af.expectedSha256 = detail::ToLowerAscii(req.files[i].sha256);
+                af.token = RandomHex(16);
+                if (af.token.empty()) {
+                    SendHttpResponse(stream, 500, "Internal Server Error");
+                    return;
+                }
+                af.expectedSize = req.files[i].size;
+                af.fileIndex = static_cast<int>(i);
+                session->fileIndexById[af.id] = i;
+                session->files.push_back(std::move(af));
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (activeSession_ || stopping_.load(std::memory_order_acquire)) {
+                SendHttpResponse(stream, 409, "Conflict");
+                return;
+            }
+            session->waitingPrompt = !cfg.quickSave;
+            activeSession_ = session;
+        }
+
+        if (!cfg.quickSave) {
+            if (cb.onIncomingPrompt) {
+                cb.onIncomingPrompt(sessionId, req.sender, req.files);
+            }
+
+            std::unique_lock<std::mutex> lock(mu_);
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(kPromptTimeoutSeconds);
+            promptCv_.wait_until(lock, deadline, [&]() {
+                return session->promptDecided || session->cancelled ||
+                       stopping_.load(std::memory_order_acquire);
+            });
+            session->waitingPrompt = false;
+
+            if (session->cancelled || stopping_.load(std::memory_order_acquire)) {
+                bool notifyFail = false;
+                std::wstring failMsg;
+                if (activeSession_.get() == session.get()) {
+                    activeSession_.reset();
+                }
+                if (!session->failedNotified) {
+                    session->failedNotified = true;
+                    notifyFail = true;
+                    failMsg = session->failReason.empty()
+                                  ? L"Transfer cancelled."
+                                  : session->failReason;
+                }
+                sessionCv_.notify_all();
+                lock.unlock();
+                if (notifyFail && cb.onReceiveFailed) {
+                    cb.onReceiveFailed(sessionId, failMsg);
+                }
+                SendHttpResponse(stream, 408, "Request Timeout");
+                return;
+            }
+
+            if (!session->promptDecided) {
+                session->cancelled = true;
+                session->failReason = L"Request timed out.";
+                bool notifyFail = false;
+                if (activeSession_.get() == session.get()) {
+                    activeSession_.reset();
+                }
+                if (!session->failedNotified) {
+                    session->failedNotified = true;
+                    notifyFail = true;
+                }
+                sessionCv_.notify_all();
+                lock.unlock();
+                if (notifyFail && cb.onReceiveFailed) {
+                    cb.onReceiveFailed(sessionId, L"Request timed out.");
+                }
+                SendHttpResponse(stream, 408, "Request Timeout");
+                return;
+            }
+
+            if (!session->promptAccepted) {
+                session->cancelled = true;
+                if (activeSession_.get() == session.get()) {
+                    activeSession_.reset();
+                }
+                sessionCv_.notify_all();
+                lock.unlock();
+                SendHttpResponse(stream, 403, "Forbidden");
+                return;
+            }
+        }
+
+        if (isTextOnly) {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                session->completed = true;
+                if (activeSession_.get() == session.get()) {
+                    activeSession_.reset();
+                }
+                sessionCv_.notify_all();
+            }
+            if (cb.onReceiveComplete) {
+                cb.onReceiveComplete(sessionId, req.sender, {}, session->textPayload);
+            }
+            SendHttpResponse(stream, 204, "No Content");
+            return;
+        }
+
+        PrepareUploadResponse resp;
+        resp.sessionId = sessionId;
+        resp.fileTokens.reserve(session->files.size());
+        for (const auto& af : session->files) {
+            resp.fileTokens.emplace_back(af.id, af.token);
+        }
+        const std::string respJson = BuildPrepareUploadResponseJson(resp);
+        SendHttpResponse(stream, 200, "OK", "application/json; charset=utf-8", respJson);
+    }
+
+    void HandleUpload(ConnectionStream* stream,
+                      const std::shared_ptr<ConnectionState>& conn,
+                      const HttpRequestHead& head,
+                      std::string_view extraBody,
+                      const ServerCallbacks& cb) {
+        const std::string sessionId = GetQueryParam(head.query, "sessionId");
+        const std::string fileId = GetQueryParam(head.query, "fileId");
+        const std::string token = GetQueryParam(head.query, "token");
+
+        if (sessionId.empty() || fileId.empty() || token.empty()) {
+            SendHttpResponse(stream, 403, "Forbidden");
+            return;
+        }
+
+        std::shared_ptr<ActiveSession> session;
+        size_t fileIdx = 0;
+        std::wstring destPath;
+        std::wstring partPath;
+        std::wstring fileNameWide;
+        std::string expectedSha256;
+        uint64_t expectedSize = 0;
+        int fileCount = 0;
+        int fileOrder = 0;
+        PeerInfo sender;
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!activeSession_ || activeSession_->sessionId != sessionId ||
+                activeSession_->cancelled || activeSession_->completed ||
+                activeSession_->waitingPrompt || activeSession_->isTextOnly) {
+                SendHttpResponse(stream, 403, "Forbidden");
+                return;
+            }
+            auto it = activeSession_->fileIndexById.find(fileId);
+            if (it == activeSession_->fileIndexById.end()) {
+                SendHttpResponse(stream, 403, "Forbidden");
+                return;
+            }
+            fileIdx = it->second;
+            ActiveFile& af = activeSession_->files[fileIdx];
+            if (!detail::ConstantTimeEqual(af.token, token)) {
+                SendHttpResponse(stream, 403, "Forbidden");
+                return;
+            }
+            if (af.started || af.completed) {
+                SendHttpResponse(stream, 409, "Conflict");
+                return;
+            }
+            if (!head.hasContentLength && !head.chunked) {
+                SendHttpResponse(stream, 400, "Bad Request");
+                return;
+            }
+
+            session = activeSession_;
+            af.started = true;
+            ++session->inFlightUploads;
+            destPath = af.destPath;
+            partPath = af.partPath;
+            fileNameWide = af.fileNameWide;
+            expectedSha256 = af.expectedSha256;
+            expectedSize = af.expectedSize;
+            fileCount = static_cast<int>(session->files.size());
+            fileOrder = af.fileIndex;
+            sender = session->sender;
+
+            std::lock_guard<std::mutex> cLock(conn->mu);
+            conn->boundSessionId = sessionId;
+        }
+
+        int httpStatus = 200;
+        const char* httpReason = "OK";
+        bool sendReply = true;
+        std::vector<std::wstring> completedPaths;
+        bool fireComplete = false;
+
+        {
+            HANDLE hFile = INVALID_HANDLE_VALUE;
+            bool committed = false;
+            bool finalizedInLock = false;
+            std::wstring localFailReason = L"Upload failed.";
+
+            struct UploadGuard {
+                HttpServer* self;
+                std::shared_ptr<ActiveSession> session;
+                std::shared_ptr<ConnectionState> conn;
+                size_t fileIdx;
+                HANDLE* hFile;
+                std::wstring partPath;
+                bool* committed;
+                bool* finalizedInLock;
+                std::wstring* failReason;
+                std::function<void(const std::string&, const std::wstring&)> onFail;
+
+                ~UploadGuard() {
+                    if (*hFile != INVALID_HANDLE_VALUE) {
+                        CloseHandle(*hFile);
+                        *hFile = INVALID_HANDLE_VALUE;
+                    }
+                    if (!*committed && !partPath.empty()) {
+                        DeleteFileW(partPath.c_str());
+                    }
+                    if (*finalizedInLock) return;
+
+                    bool notifyFail = false;
+                    std::wstring msg;
+                    {
+                        std::lock_guard<std::mutex> lock(self->mu_);
+                        {
+                            std::lock_guard<std::mutex> cLock(conn->mu);
+                            conn->boundSessionId.clear();
+                        }
+                        session->files[fileIdx].deletedPart = true;
+                        --session->inFlightUploads;
+                        if (!session->cancelled) {
+                            session->cancelled = true;
+                            session->failReason = *failReason;
+                            self->AbortSessionConnectionsLocked(session->sessionId);
+                        }
+                        if (self->activeSession_.get() == session.get() &&
+                            session->inFlightUploads == 0 && !session->waitingPrompt) {
+                            self->activeSession_.reset();
+                        }
+                        if (!session->failedNotified) {
+                            session->failedNotified = true;
+                            notifyFail = true;
+                            msg = session->failReason.empty() ? *failReason : session->failReason;
+                        }
+                        self->sessionCv_.notify_all();
+                    }
+                    if (notifyFail && onFail) {
+                        onFail(session->sessionId, msg);
+                    }
+                }
+            } uploadGuard{this, session, conn, fileIdx, &hFile, partPath,
+                          &committed, &finalizedInLock, &localFailReason, cb.onReceiveFailed};
+
+            do {
+                const std::wstring parentDir = detail::ParentDirOf(destPath);
+                if (!parentDir.empty()) {
+                    const int dirRes = SHCreateDirectoryExW(nullptr, parentDir.c_str(), nullptr);
+                    if (dirRes != ERROR_SUCCESS && dirRes != ERROR_ALREADY_EXISTS &&
+                        dirRes != ERROR_FILE_EXISTS) {
+                        localFailReason = L"Failed to create destination folder.";
+                        httpStatus = 500;
+                        httpReason = "Internal Server Error";
+                        break;
+                    }
+                }
+
+                hFile = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hFile == INVALID_HANDLE_VALUE) {
+                    localFailReason = L"Failed to create temporary file.";
+                    httpStatus = 500;
+                    httpReason = "Internal Server Error";
+                    break;
+                }
+
+                Sha256Hasher hasher;
+                const bool verifySha = !expectedSha256.empty();
+                if (verifySha && !hasher.Init()) {
+                    localFailReason = L"Failed to initialize checksum verifier.";
+                    httpStatus = 500;
+                    httpReason = "Internal Server Error";
+                    break;
+                }
+
+                if (head.expectContinue) {
+                    if (!stream->WriteString("HTTP/1.1 100 Continue\r\n\r\n")) {
+                        localFailReason = L"Sender disconnected.";
+                        sendReply = false;
+                        break;
+                    }
+                }
+
+                const auto startTime = std::chrono::steady_clock::now();
+                auto lastProgressTime = startTime;
+                uint64_t bytesWritten = 0;
+                const uint64_t totalForProgress =
+                    head.hasContentLength ? head.contentLength : expectedSize;
+
+                auto reportProgress = [&](bool force) {
+                    if (!cb.onReceiveProgress) return;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!force &&
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now - lastProgressTime)
+                                .count() < 100) {
+                        return;
+                    }
+                    lastProgressTime = now;
+                    const double elapsedSec =
+                        std::chrono::duration<double>(now - startTime).count();
+                    const double speedBps =
+                        (elapsedSec > 0.001) ? (static_cast<double>(bytesWritten) / elapsedSec) : 0.0;
+                    cb.onReceiveProgress(sessionId, sender, fileNameWide, fileOrder, fileCount,
+                                         bytesWritten, totalForProgress, speedBps);
+                };
+
+                auto isAborted = [&]() -> bool {
+                    return conn->abortFlag.load(std::memory_order_acquire) ||
+                           stopping_.load(std::memory_order_acquire);
+                };
+
+                std::vector<uint8_t> writeBuf;
+                writeBuf.reserve(kStreamChunkBytes);
+
+                auto flushWriteBuf = [&]() -> bool {
+                    if (writeBuf.empty()) return true;
+                    if (!detail::WriteFileAllExact(hFile, writeBuf.data(), writeBuf.size())) {
+                        return false;
+                    }
+                    writeBuf.clear();
+                    return true;
+                };
+
+                auto consumePayloadBytes = [&](const uint8_t* p, size_t n) -> bool {
+                    if (n == 0) return true;
+                    if (isAborted()) {
+                        localFailReason = L"Transfer cancelled.";
+                        sendReply = false;
+                        return false;
+                    }
+                    if (verifySha && !hasher.Update(p, n)) {
+                        localFailReason = L"Checksum calculation failed.";
+                        httpStatus = 500;
+                        httpReason = "Internal Server Error";
+                        return false;
+                    }
+                    size_t off = 0;
+                    while (off < n) {
+                        const size_t space = kStreamChunkBytes - writeBuf.size();
+                        const size_t take = std::min(space, n - off);
+                        writeBuf.insert(writeBuf.end(), p + off, p + off + take);
+                        off += take;
+                        bytesWritten += take;
+                        if (writeBuf.size() == kStreamChunkBytes) {
+                            if (!flushWriteBuf()) {
+                                localFailReason = L"Disk write failed.";
+                                httpStatus = 500;
+                                httpReason = "Internal Server Error";
+                                return false;
+                            }
+                            reportProgress(false);
+                        }
+                    }
+                    return true;
+                };
+
+                bool streamOk = true;
+                std::vector<uint8_t> readBuf(kStreamChunkBytes);
+                if (head.hasContentLength) {
+                    uint64_t remaining = head.contentLength;
+                    if (!extraBody.empty() && remaining > 0) {
+                        const size_t take = static_cast<size_t>(
+                            std::min<uint64_t>(extraBody.size(), remaining));
+                        if (!consumePayloadBytes(reinterpret_cast<const uint8_t*>(extraBody.data()),
+                                                 take)) {
+                            streamOk = false;
+                        } else {
+                            remaining -= take;
+                        }
+                    }
+                    while (streamOk && remaining > 0) {
+                        if (isAborted()) {
+                            localFailReason = L"Transfer cancelled.";
+                            sendReply = false;
+                            streamOk = false;
+                            break;
+                        }
+                        const int want = static_cast<int>(
+                            std::min<uint64_t>(readBuf.size(), remaining));
+                        const int n = stream->Read(readBuf.data(), want, kBodyReadTimeoutMs);
+                        if (n <= 0) {
+                            localFailReason = L"Sender disconnected during upload.";
+                            sendReply = false;
+                            streamOk = false;
+                            break;
+                        }
+                        if (!consumePayloadBytes(readBuf.data(), static_cast<size_t>(n))) {
+                            streamOk = false;
+                            break;
+                        }
+                        remaining -= static_cast<uint64_t>(n);
+                    }
+                } else {
+                    ChunkedBodyDecoder dec;
+                    bool consumerFailed = false;
+                    auto onChunk = [&](const uint8_t* p, size_t n) -> bool {
+                        if (!consumePayloadBytes(p, n)) {
+                            consumerFailed = true;
+                            return false;
+                        }
+                        return true;
+                    };
+                    auto res = ChunkedBodyDecoder::FeedResult::NeedMore;
+                    if (!extraBody.empty()) {
+                        res = dec.Feed(reinterpret_cast<const uint8_t*>(extraBody.data()),
+                                       extraBody.size(), onChunk);
+                    }
+                    while (res == ChunkedBodyDecoder::FeedResult::NeedMore) {
+                        if (isAborted()) {
+                            localFailReason = L"Transfer cancelled.";
+                            sendReply = false;
+                            streamOk = false;
+                            break;
+                        }
+                        const int n = stream->Read(readBuf.data(), static_cast<int>(readBuf.size()),
+                                                   kBodyReadTimeoutMs);
+                        if (n <= 0) {
+                            localFailReason = L"Sender disconnected during upload.";
+                            sendReply = false;
+                            streamOk = false;
+                            break;
+                        }
+                        res = dec.Feed(readBuf.data(), static_cast<size_t>(n), onChunk);
+                    }
+                    if (streamOk && res != ChunkedBodyDecoder::FeedResult::Done) {
+                        streamOk = false;
+                        if (!consumerFailed) {
+                            localFailReason = L"Malformed chunked upload stream.";
+                            httpStatus = 400;
+                            httpReason = "Bad Request";
+                        }
+                    }
+                }
+                if (!streamOk) break;
+
+                if (!flushWriteBuf()) {
+                    localFailReason = L"Disk write failed.";
+                    httpStatus = 500;
+                    httpReason = "Internal Server Error";
+                    break;
+                }
+
+                if (verifySha) {
+                    std::string actualSha;
+                    if (!hasher.FinishHex(&actualSha) || actualSha != expectedSha256) {
+                        localFailReason = L"File checksum mismatch.";
+                        httpStatus = 422;
+                        httpReason = "Unprocessable Entity";
+                        break;
+                    }
+                }
+
+                CloseHandle(hFile);
+                hFile = INVALID_HANDLE_VALUE;
+
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    if (session->cancelled || stopping_.load(std::memory_order_acquire)) {
+                        localFailReason = L"Transfer cancelled.";
+                        httpStatus = 409;
+                        httpReason = "Conflict";
+                        break;
+                    }
+                }
+
+                if (!MoveFileExW(partPath.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                    localFailReason = L"Failed to finalize uploaded file.";
+                    httpStatus = 500;
+                    httpReason = "Internal Server Error";
+                    break;
+                }
+                committed = true;
+                reportProgress(true);
+
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    {
+                        std::lock_guard<std::mutex> cLock(conn->mu);
+                        conn->boundSessionId.clear();
+                    }
+                    ActiveFile& af = session->files[fileIdx];
+                    af.completed = true;
+                    af.deletedPart = true;
+                    session->savedPaths.push_back(destPath);
+                    --session->inFlightUploads;
+                    finalizedInLock = true;
+
+                    bool allDone = true;
+                    for (const auto& f : session->files) {
+                        if (!f.completed) {
+                            allDone = false;
+                            break;
+                        }
+                    }
+
+                    if (session->cancelled || stopping_.load(std::memory_order_acquire)) {
+                        if (activeSession_.get() == session.get() &&
+                            session->inFlightUploads == 0 && !session->waitingPrompt) {
+                            activeSession_.reset();
+                        }
+                        httpStatus = 409;
+                        httpReason = "Conflict";
+                    } else if (allDone) {
+                        session->completed = true;
+                        completedPaths = session->savedPaths;
+                        fireComplete = true;
+                        if (activeSession_.get() == session.get()) {
+                            activeSession_.reset();
+                        }
+                    }
+                    sessionCv_.notify_all();
+                }
+            } while (false);
+        }
+
+        if (fireComplete && cb.onReceiveComplete) {
+            cb.onReceiveComplete(sessionId, sender, completedPaths, L"");
+        }
+        if (sendReply) {
+            SendHttpResponse(stream, httpStatus, httpReason);
+        }
+    }
+
+    void HandleCancel(ConnectionStream* stream, const HttpRequestHead& head) {
+        const std::string sessionId = GetQueryParam(head.query, "sessionId");
+        bool hasActive = false;
+        bool matches = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            hasActive = (activeSession_ != nullptr);
+            matches = hasActive && !sessionId.empty() && activeSession_->sessionId == sessionId;
+        }
+        if (!hasActive) {
+            SendHttpResponse(stream, 200, "OK");
+            return;
+        }
+        if (!matches) {
+            SendHttpResponse(stream, 403, "Forbidden");
+            return;
+        }
+        CancelSessionInternal(sessionId, L"Transfer cancelled by sender.");
+        SendHttpResponse(stream, 200, "OK");
+    }
+
+    mutable std::mutex mu_;
+    std::condition_variable promptCv_;
+    std::condition_variable sessionCv_;
+    ServerConfig config_;
+    ServerCallbacks callbacks_;
+    SOCKET listenSock_ = INVALID_SOCKET;
+    std::atomic<uint16_t> boundPort_{0};
+    std::atomic<bool> stopping_{false};
+    bool running_ = false;
+    bool wsaStarted_ = false;
+    std::thread acceptThread_;
+    std::vector<ActiveWorker> workers_;
+    std::shared_ptr<ActiveSession> activeSession_;
+};
 
 } // namespace LocalSendCore
 // ==LocalSendCore end==
