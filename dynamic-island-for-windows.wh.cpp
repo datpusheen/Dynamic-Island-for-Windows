@@ -102,6 +102,7 @@ With **Illustrated clock** enabled under **Settings → Modules & Features**, ri
 - **Online game covers** are optional. Steam receives game titles inferred from transfers, including torrents, via store.steampowered.com. Artwork comes from shared.akamai.steamstatic.com. Leave online cover searches off to avoid these requests.
 - **Lyrics** sends track title, artist, album and duration only to enabled providers when displaying lyrics: Spicy Lyrics (`api.spicylyrics.org`, off by default and only with your own approved API key), lrc.red / BiniLyrics (`lrc.red`; the BiniLyrics endpoint now redirects to the same lrc.red backend, so it is one provider, not two duplicate requests), and LRCLIB (`lrclib.net`). Provider order is Spicy, then lrc.red / BiniLyrics, then LRCLIB; the search stops early only on real per-word or per-syllable timing. Disable lyrics views or a provider to stop its lookups.
 - **Quick Lookup** sends submitted text to en.wiktionary.org, en.wikipedia.org or api.dictionaryapi.dev. Leave Quick Lookup off to disable it.
+- **LocalSend** is off by default. When enabled, it communicates exclusively on your local network (no external internet servers) using UDP multicast (`224.0.0.167:53317`) for nearby device discovery and TCP HTTP/HTTPS (default port `53317`, fallback `53318–53327`) for transfers. Enabling receiving listens for incoming LAN connections and may trigger a standard Windows Defender Firewall inbound prompt; turn off LocalSend receive to run in send-only mode, or disable LocalSend to stop all LocalSend network activity.
 
 ## Local data and compatibility
 
@@ -13469,6 +13470,7 @@ enum class IslandKind {
     MicMute,    // "Microphone On / Off" pill
     Split,
     Lookup,
+    LocalSend,
     SongId,
     Drop,       // Local transfer result
 };
@@ -14423,6 +14425,8 @@ struct DropSnapshot {
     double expiresAt = 0.0;
     bool risky = false;      // `path` runs code when opened (.exe, .msi, .bat...): Open needs a second click
     bool openArmed = false;  // the first click on Open happened
+    bool pinnedText = false; // received text-only payload: stays pinned until Copy or Dismiss
+    std::wstring copyText;   // full text copied only when the user clicks Copy
 };
 
 // Transfer result button layout.
@@ -14431,6 +14435,7 @@ namespace DropLayout {
     constexpr float kWidth3 = 410.0f;  // a local file: Copy, Open, Show
     constexpr float kHeight = 64.0f;
     constexpr float kBtnW = 58.0f;
+    constexpr float kDismissBtnW = 32.0f;
     constexpr float kBtnH = 28.0f;
     constexpr float kBtnGap = 6.0f;
     constexpr float kPadR = 14.0f;
@@ -14438,6 +14443,22 @@ namespace DropLayout {
     // Left edge of button i (0 = leftmost) in content space, for `count` buttons.
     constexpr float BtnLeft(float width, int count, int i) {
         return width - kPadR - float(count - i) * kBtnW - float(count - 1 - i) * kBtnGap;
+    }
+
+    constexpr void BtnSpan(float width, int count, bool pinnedText, int i, float* outLeft, float* outWidth) {
+        if (pinnedText && count == 2) {
+            const float rightBtnLeft = width - kPadR - kDismissBtnW;
+            if (i == 0) {
+                *outLeft = rightBtnLeft - kBtnGap - kBtnW;
+                *outWidth = kBtnW;
+            } else {
+                *outLeft = rightBtnLeft;
+                *outWidth = kDismissBtnW;
+            }
+            return;
+        }
+        *outLeft = BtnLeft(width, count, i);
+        *outWidth = kBtnW;
     }
 }
 
@@ -14473,7 +14494,187 @@ struct LocalSendSnapshot {
     int fileCount = 0, currentFileIndex = 0;
     uint64_t bytesTransferred = 0, bytesTotal = 0;
     double speedBps = 0.0, expiresAt = 0.0;
+    bool collapsed = false;
+    bool silentReceive = false;
 };
+
+namespace LocalSendLayout {
+    constexpr float kDropZoneW = 360.0f;
+    constexpr float kDropZoneH = 96.0f;
+    constexpr float kPickerW = 380.0f;
+    constexpr float kPickerH = 184.0f;
+    constexpr float kPinW = 340.0f;
+    constexpr float kPinH = 104.0f;
+    constexpr float kIncomingW = 380.0f;
+    constexpr float kIncomingH = 118.0f;
+    constexpr float kProgressW = 360.0f;
+    constexpr float kProgressH = 92.0f;
+    constexpr float kCollapsedW = 96.0f;
+    constexpr float kCollapsedH = 36.0f;
+    constexpr int kVisiblePeers = 3;
+    constexpr float kRowTop = 46.0f;
+    constexpr float kRowH = 38.0f;
+    constexpr float kRowGap = 6.0f;
+    constexpr float kRowPadX = 14.0f;
+
+    constexpr D2D1_RECT_F DropCloseBtn(float w) { return {w - 40.0f, 18.0f, w - 16.0f, 42.0f}; }
+    constexpr D2D1_RECT_F PickerRefreshBtn(float w) { return {w - 72.0f, 13.0f, w - 46.0f, 37.0f}; }
+    constexpr D2D1_RECT_F PickerCloseBtn(float w) { return {w - 40.0f, 13.0f, w - 14.0f, 37.0f}; }
+    constexpr D2D1_RECT_F PickerRetryBtn(float w) { return {w * 0.5f - 42.0f, 122.0f, w * 0.5f + 42.0f, 150.0f}; }
+    constexpr D2D1_RECT_F PickerRowRect(float w, int row) {
+        const float top = kRowTop + float(row) * (kRowH + kRowGap);
+        return {kRowPadX, top, w - kRowPadX, top + kRowH};
+    }
+    constexpr D2D1_RECT_F PickerListArea(float w) {
+        return {kRowPadX, kRowTop, w - kRowPadX, kRowTop + float(kVisiblePeers) * kRowH + float(kVisiblePeers - 1) * kRowGap};
+    }
+    constexpr D2D1_RECT_F PinCloseBtn(float w) { return {w - 40.0f, 12.0f, w - 14.0f, 36.0f}; }
+    constexpr D2D1_RECT_F PinBoxRect(float w) { return {14.0f, 44.0f, w - 84.0f, 74.0f}; }
+    constexpr D2D1_RECT_F PinSendBtn(float w) { return {w - 76.0f, 44.0f, w - 14.0f, 74.0f}; }
+    constexpr D2D1_RECT_F IncomingDeclineBtn(float w) { return {w - 190.0f, 74.0f, w - 104.0f, 104.0f}; }
+    constexpr D2D1_RECT_F IncomingAcceptBtn(float w) { return {w - 96.0f, 74.0f, w - 16.0f, 104.0f}; }
+    constexpr D2D1_RECT_F ProgressCancelBtn(float w) { return {w - 76.0f, 19.0f, w - 14.0f, 47.0f}; }
+
+    inline bool Contains(D2D1_RECT_F r, float x, float y, float pad = 0.0f) {
+        return x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad;
+    }
+
+    inline bool IsActive(const LocalSendSnapshot& ls, const Settings& settings, double now) {
+        if (!settings.localSendModule || ls.phase == LocalSendPhase::Idle || ls.silentReceive) {
+            return false;
+        }
+        if (ls.phase == LocalSendPhase::Preparing ||
+            ls.phase == LocalSendPhase::Uploading ||
+            ls.phase == LocalSendPhase::Receiving) {
+            return true;
+        }
+        if (ls.expiresAt > 0.0 && now >= ls.expiresAt) {
+            return false;
+        }
+        return true;
+    }
+}  // namespace LocalSendLayout
+
+enum class LocalSendHitKind {
+    None,
+    Close,
+    Refresh,
+    Retry,
+    PeerRow,
+    PinBox,
+    PinSend,
+    Accept,
+    Decline,
+    Cancel,
+    ToggleCollapse,
+};
+
+struct LocalSendHitGeometry {
+    D2D1_RECT_F rect = {};
+    float scale = 1.0f;
+    ULONGLONG stamp = 0;
+    LocalSendPhase phase = LocalSendPhase::Idle;
+    bool collapsed = false;
+    int peerCount = 0;
+    int peerScroll = 0;
+};
+LocalSendHitGeometry g_localSendHit;
+
+inline bool LocalSendClientToLocal(int clientX, int clientY, float* outX, float* outY, float* outW, float* outH) {
+    const LocalSendHitGeometry& g = g_localSendHit;
+    if (g.stamp == 0 || GetTickCount64() - g.stamp > 500 || g.phase == LocalSendPhase::Idle) {
+        return false;
+    }
+    const float cx = (g.rect.left + g.rect.right) * 0.5f;
+    const float cy = (g.rect.top + g.rect.bottom) * 0.5f;
+    const float scale = g.scale < 0.05f ? 1.0f : g.scale;
+    const float x = (float(clientX) - cx) / scale + cx - g.rect.left;
+    const float y = (float(clientY) - cy) / scale + cy - g.rect.top;
+    const float w = g.rect.right - g.rect.left;
+    const float h = g.rect.bottom - g.rect.top;
+    if (x < 0.0f || x > w || y < 0.0f || y > h) {
+        return false;
+    }
+    *outX = x;
+    *outY = y;
+    *outW = w;
+    *outH = h;
+    return true;
+}
+
+inline LocalSendHitKind LocalSendHitAt(int clientX, int clientY, int* peerIndexOut = nullptr) {
+    if (peerIndexOut) *peerIndexOut = -1;
+    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+    if (!LocalSendClientToLocal(clientX, clientY, &x, &y, &w, &h)) {
+        return LocalSendHitKind::None;
+    }
+    const LocalSendHitGeometry& g = g_localSendHit;
+    switch (g.phase) {
+        case LocalSendPhase::DropZone:
+            if (LocalSendLayout::Contains(LocalSendLayout::DropCloseBtn(w), x, y, 3.0f)) {
+                return LocalSendHitKind::Close;
+            }
+            return LocalSendHitKind::None;
+        case LocalSendPhase::DevicePicker:
+            if (LocalSendLayout::Contains(LocalSendLayout::PickerCloseBtn(w), x, y, 3.0f)) {
+                return LocalSendHitKind::Close;
+            }
+            if (LocalSendLayout::Contains(LocalSendLayout::PickerRefreshBtn(w), x, y, 3.0f)) {
+                return LocalSendHitKind::Refresh;
+            }
+            if (g.peerCount <= 0) {
+                if (LocalSendLayout::Contains(LocalSendLayout::PickerRetryBtn(w), x, y, 3.0f)) {
+                    return LocalSendHitKind::Retry;
+                }
+                return LocalSendHitKind::None;
+            }
+            {
+                const int maxScroll = std::max(0, g.peerCount - LocalSendLayout::kVisiblePeers);
+                const int scroll = std::clamp(g.peerScroll, 0, maxScroll);
+                for (int r = 0; r < LocalSendLayout::kVisiblePeers; ++r) {
+                    const int idx = scroll + r;
+                    if (idx >= g.peerCount) break;
+                    if (LocalSendLayout::Contains(LocalSendLayout::PickerRowRect(w, r), x, y)) {
+                        if (peerIndexOut) *peerIndexOut = idx;
+                        return LocalSendHitKind::PeerRow;
+                    }
+                }
+            }
+            return LocalSendHitKind::None;
+        case LocalSendPhase::PinPrompt:
+            if (LocalSendLayout::Contains(LocalSendLayout::PinCloseBtn(w), x, y, 3.0f)) {
+                return LocalSendHitKind::Close;
+            }
+            if (LocalSendLayout::Contains(LocalSendLayout::PinSendBtn(w), x, y, 2.0f)) {
+                return LocalSendHitKind::PinSend;
+            }
+            if (LocalSendLayout::Contains(LocalSendLayout::PinBoxRect(w), x, y, 2.0f)) {
+                return LocalSendHitKind::PinBox;
+            }
+            return LocalSendHitKind::None;
+        case LocalSendPhase::IncomingPrompt:
+            if (LocalSendLayout::Contains(LocalSendLayout::IncomingDeclineBtn(w), x, y, 2.0f)) {
+                return LocalSendHitKind::Decline;
+            }
+            if (LocalSendLayout::Contains(LocalSendLayout::IncomingAcceptBtn(w), x, y, 2.0f)) {
+                return LocalSendHitKind::Accept;
+            }
+            return LocalSendHitKind::None;
+        case LocalSendPhase::Preparing:
+        case LocalSendPhase::Uploading:
+        case LocalSendPhase::Receiving:
+            if (h >= 52.0f && LocalSendLayout::Contains(LocalSendLayout::ProgressCancelBtn(w), x, y, 2.0f)) {
+                return LocalSendHitKind::Cancel;
+            }
+            if (g.phase == LocalSendPhase::Uploading || g.phase == LocalSendPhase::Receiving) {
+                return LocalSendHitKind::ToggleCollapse;
+            }
+            return LocalSendHitKind::None;
+        case LocalSendPhase::Idle:
+        default:
+            return LocalSendHitKind::None;
+    }
+}
 
 struct SharedState {
     MediaSnapshot media;
@@ -14505,6 +14706,7 @@ struct SharedState {
     std::shared_ptr<const std::vector<ClipRow>> clipRows;  // the Clipboard tab, newest first
     std::vector<uint64_t> clipSelected;                   // its entries picked with Ctrl+click
     DropSnapshot drop;
+    LocalSendSnapshot localSend;
     TrafficCollect::Snapshot traffic;   // the Transfers tab and rings, refreshed once a second
 };
 
@@ -14565,16 +14767,17 @@ struct MicDotTargets {
 MicDotTargets g_micDots, g_frameMicDots;
 MicDotHitGeometry g_pressedMicDot;
 
-// Local results offer Copy, Open and Show for files or Open for a Steam game.
+// Local results offer Copy, Open and Show for files, Copy and Dismiss for pinned text, or Open for a Steam game.
 int DropButtonCount(const DropSnapshot& d) {
     if (d.mode != DropMode::Received) return 0;
+    if (d.pinnedText) return 2;
     if (!d.path.empty()) return 3;
     if (!d.link.empty()) return 1;
     return 0;
 }
 
 // Index of the pill button under a client point, or -1.
-int DropButtonAt(int clientX, int clientY, int count) {
+int DropButtonAt(int clientX, int clientY, int count, bool pinnedText = false) {
     const DropHitGeometry& g = g_dropHit;
     if (count <= 0 || g.stamp == 0 || GetTickCount64() - g.stamp > 500) return -1;
     const float cx = (g.rect.left + g.rect.right) * 0.5f;
@@ -14587,8 +14790,10 @@ int DropButtonAt(int clientX, int clientY, int count) {
     const float top = (height - DropLayout::kBtnH) * 0.5f;
     if (y < top - 4.0f || y > top + DropLayout::kBtnH + 4.0f) return -1;
     for (int i = 0; i < count; ++i) {
-        const float left = DropLayout::BtnLeft(width, count, i);
-        if (x >= left - 3.0f && x <= left + DropLayout::kBtnW + 3.0f) return i;
+        float left = 0.0f;
+        float btnW = DropLayout::kBtnW;
+        DropLayout::BtnSpan(width, count, pinnedText, i, &left, &btnW);
+        if (x >= left - 3.0f && x <= left + btnW + 3.0f) return i;
     }
     return -1;
 }
@@ -14728,6 +14933,7 @@ std::atomic<uint64_t> g_clipFlashId{0};   // the entry just copied again: its ro
 std::atomic<double> g_clipFlashUntil{0.0};
 std::vector<ClipRow> g_clipRows;          // the list itself, newest first (g_stateMutex)
 std::atomic<bool> g_trayDragOver{false};      // a file drag from outside is hovering the island
+std::atomic<bool> g_localSendDragOver{false}; // a drag is hovering LocalSend DropZone
 std::atomic<bool> g_trayInternalDrag{false};  // a drag that started from the tray itself is running
 
 constexpr UINT_PTR kClipHistoryTimerId = 0x4948;  // "IH": a copy has settled, add it to the Clipboard tab
@@ -16614,6 +16820,24 @@ void StopLocalSendServices();
 std::wstring ResolveLocalSendAlias(const std::wstring& configured);
 std::wstring ResolveLocalSendSaveFolder(const std::wstring& configured);
 std::atomic<bool> g_localSendLifecycleReady{false};
+std::atomic<bool> g_localSendPinFocusOpen{false};
+bool LocalSendIsDropZoneActive();
+void LocalSendOnDropPaths(const std::vector<std::wstring>& paths);
+void LocalSendOnDropText(const std::wstring& rawText);
+void LocalSendRefreshPeersIfNeeded(double now);
+void BeginLocalSendPinSession(HWND hwnd);
+void EndLocalSendPinSession(HWND hwnd);
+void HandleLocalSendClick(HWND hwnd, int xPos, int yPos);
+bool HandleLocalSendKeyDown(HWND hwnd, WPARAM vk);
+bool HandleLocalSendChar(wchar_t ch);
+bool HandleLocalSendWheel(int delta, int clientX, int clientY);
+namespace LocalTransfer {
+PixelsRef IconForPath(const std::wstring& path);
+void SetPill(DropMode mode, const std::wstring& title, const std::wstring& subtitle, double seconds,
+             const std::wstring& path = std::wstring(),
+             const std::wstring& link = std::wstring(), PixelsRef icon = PixelsRef(),
+             bool notify = true);
+}  // namespace LocalTransfer
 
 void LoadSettings() {
     Settings next;
@@ -28044,9 +28268,17 @@ struct LocalSendRuntime {
     std::string selfFingerprint;
     bool selfEncryption = true;
 
-    // Guarded by g_stateMutex (Task 6 will expose snapshot inside SharedState).
-    LocalSendSnapshot snapshot;
+    // Guarded by g_stateMutex (snapshot lives in SharedState::localSend).
     std::string activeIncomingSessionId;
+    std::vector<LocalSendCore::FileEntry> stagedFiles;
+    LocalSendCore::PeerInfo activeTarget;
+    uint64_t activeSendGen = 0;
+    uint64_t lastSendProgressMs = 0;
+    uint64_t lastRecvProgressMs = 0;
+    int lastRecvFileIndex = -1;
+    int lastSendFileIndex = -1;
+    bool userCancelledReceive = false;
+    bool pendingPinFocus = false;
 
     // Declaration order ensures reverse destruction tears down sendClient,
     // discovery, and server (joining all threads / SchannelSession instances)
@@ -28059,6 +28291,45 @@ struct LocalSendRuntime {
 
 LocalSendRuntime g_localSend;
 bool g_localSendHotkeyRegistered = false;  // render thread only
+HWND g_localSendPinPrevForeground = nullptr;  // render thread only
+std::atomic<int> g_localSendHoverKind{static_cast<int>(LocalSendHitKind::None)};
+std::atomic<int> g_localSendHoverPeer{-1};
+
+std::wstring LocalSendCollapsePreview(const std::wstring& rawText, size_t maxChars = 60) {
+    std::wstring preview;
+    bool lastSpace = true;
+    bool truncated = false;
+    for (size_t i = 0; i < rawText.size(); ++i) {
+        wchar_t ch = rawText[i];
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t') {
+            ch = L' ';
+        }
+        if (ch == L' ') {
+            if (lastSpace) continue;
+            lastSpace = true;
+        } else {
+            lastSpace = false;
+        }
+        if (preview.size() >= maxChars) {
+            truncated = true;
+            break;
+        }
+        preview.push_back(ch);
+        if (IS_HIGH_SURROGATE(ch) && i + 1 < rawText.size()) {
+            preview.push_back(rawText[++i]);
+        }
+    }
+    while (!preview.empty() && preview.back() == L' ') {
+        preview.pop_back();
+    }
+    if (!preview.empty() && IS_HIGH_SURROGATE(preview.back())) {
+        preview.pop_back();
+    }
+    if (truncated && !preview.empty()) {
+        preview += L"\u2026";
+    }
+    return preview;
+}
 
 std::wstring ResolveLocalSendAlias(const std::wstring& configured) {
     if (!configured.empty()) {
@@ -28144,7 +28415,7 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
     };
     cb.isSessionBusy = []() {
         std::lock_guard lock(g_stateMutex);
-        return g_localSend.snapshot.phase != LocalSendPhase::Idle;
+        return g_state.localSend.phase != LocalSendPhase::Idle;
     };
     cb.onIncomingPrompt = [](const std::string& sessionId,
                              const LocalSendCore::PeerInfo& sender,
@@ -28156,18 +28427,26 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
         {
             std::lock_guard lock(g_stateMutex);
             g_localSend.activeIncomingSessionId = sessionId;
+            g_localSend.userCancelledReceive = false;
+            g_localSend.lastRecvProgressMs = 0;
+            g_localSend.lastRecvFileIndex = -1;
             LocalSendSnapshot snap;
             snap.phase = LocalSendPhase::IncomingPrompt;
             snap.activePeerAlias = SharedJson::FromUtf8(sender.alias);
             snap.activePeerType = SharedJson::FromUtf8(sender.deviceType);
             snap.fileCount = static_cast<int>(files.size());
-            snap.payloadSummary = LocalSendCore::FormatTransferSummary(files);
-            if (files.size() == 1 && !files[0].preview.empty()) {
-                snap.textPreview = SharedJson::FromUtf8(files[0].preview);
+            if (files.size() == 1 && files[0].isText && !files[0].preview.empty()) {
+                snap.payloadSummary = L"Text message";
+                snap.textPreview = LocalSendCollapsePreview(SharedJson::FromUtf8(files[0].preview), 64);
+            } else {
+                snap.payloadSummary = LocalSendCore::FormatTransferSummary(files);
+                if (files.size() == 1 && !files[0].preview.empty()) {
+                    snap.textPreview = LocalSendCollapsePreview(SharedJson::FromUtf8(files[0].preview), 64);
+                }
             }
             snap.bytesTotal = totalBytes;
             snap.expiresAt = NowSeconds() + 60.0;
-            g_localSend.snapshot = std::move(snap);
+            g_state.localSend = std::move(snap);
         }
         g_clickExpanded = true;
         g_layoutDirty = true;
@@ -28181,14 +28460,35 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
                               uint64_t done,
                               uint64_t total,
                               double speedBps) {
+        const uint64_t nowMs = GetTickCount64();
+        const bool isSilentNow = g_manuallyHidden.load() || g_isFullscreen.load(std::memory_order_relaxed);
+        bool enteredReceiving = false;
+        bool shouldNotify = false;
+        bool silent = false;
         {
             std::lock_guard lock(g_stateMutex);
             if (!g_localSend.activeIncomingSessionId.empty() &&
                 g_localSend.activeIncomingSessionId != sessionId) {
                 return;
             }
+            auto& snap = g_state.localSend;
+            const bool first = (snap.phase != LocalSendPhase::Receiving) ||
+                               (g_localSend.activeIncomingSessionId != sessionId);
+            const bool fileChanged = (fileIndex != g_localSend.lastRecvFileIndex);
+            const bool complete = (total > 0 && done >= total);
+            if (!first && !fileChanged && !complete &&
+                (nowMs - g_localSend.lastRecvProgressMs) < 55) {
+                return;
+            }
             g_localSend.activeIncomingSessionId = sessionId;
-            auto& snap = g_localSend.snapshot;
+            g_localSend.lastRecvProgressMs = nowMs;
+            g_localSend.lastRecvFileIndex = fileIndex;
+            if (first) {
+                snap.collapsed = false;
+                snap.silentReceive = isSilentNow;
+                enteredReceiving = true;
+            }
+            silent = snap.silentReceive;
             snap.phase = LocalSendPhase::Receiving;
             snap.activePeerAlias = SharedJson::FromUtf8(sender.alias);
             snap.activePeerType = SharedJson::FromUtf8(sender.deviceType);
@@ -28199,26 +28499,90 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
             snap.bytesTotal = total;
             snap.speedBps = speedBps;
             snap.expiresAt = 0.0;
+            shouldNotify = !silent && !isSilentNow;
         }
-        if (!g_manuallyHidden.load() && !g_isFullscreen.load(std::memory_order_relaxed)) {
+        if (shouldNotify) {
             g_layoutDirty = true;
-            TriggerNudge();
+            if (enteredReceiving) {
+                TriggerNudge();
+            }
         }
     };
     cb.onReceiveComplete = [](const std::string& sessionId,
-                              const LocalSendCore::PeerInfo&,
+                              const LocalSendCore::PeerInfo& sender,
                               const std::vector<std::wstring>& savedPaths,
                               const std::wstring& textPayload) {
+        const std::wstring senderAlias = SharedJson::FromUtf8(sender.alias);
+        bool silent = false;
         {
             std::lock_guard lock(g_stateMutex);
             if (!g_localSend.activeIncomingSessionId.empty() &&
                 g_localSend.activeIncomingSessionId != sessionId) {
                 return;
             }
+            silent = g_state.localSend.silentReceive;
             g_localSend.activeIncomingSessionId.clear();
-            g_localSend.snapshot = LocalSendSnapshot{};
+            g_localSend.userCancelledReceive = false;
+            g_localSend.lastRecvProgressMs = 0;
+            g_localSend.lastRecvFileIndex = -1;
+            g_state.localSend = LocalSendSnapshot{};
         }
-        if (!g_manuallyHidden.load() && !g_isFullscreen.load(std::memory_order_relaxed)) {
+        const bool suppressUi = silent || g_manuallyHidden.load() ||
+                                g_isFullscreen.load(std::memory_order_relaxed);
+        if (!savedPaths.empty()) {
+            const std::wstring firstPath = savedPaths[0];
+            const bool risky = RunsCodeWhenOpened(firstPath);
+            const std::wstring title = (savedPaths.size() == 1)
+                                           ? TransferCore::SafeDisplay(TransferCore::LeafName(firstPath))
+                                           : (std::to_wstring(savedPaths.size()) + L" files received");
+            std::wstring sub = senderAlias.empty() ? L"LocalSend" : (L"From " + senderAlias);
+            if (risky) {
+                sub = L"Program \u00B7 " + sub;
+            }
+            const PixelsRef icon = LocalTransfer::IconForPath(firstPath);
+            {
+                std::lock_guard lock(g_stateMutex);
+                DropSnapshot& d = g_state.drop;
+                d.active = true;
+                d.mode = DropMode::Received;
+                d.title = title;
+                d.subtitle = sub;
+                d.path = firstPath;
+                d.link.clear();
+                d.icon = icon;
+                d.expiresAt = NowSeconds() + 8.0;
+                d.risky = risky;
+                d.openArmed = false;
+                d.pinnedText = false;
+                d.copyText.clear();
+            }
+            if (!suppressUi) {
+                g_layoutDirty = true;
+                TriggerNudge();
+            }
+        } else if (!textPayload.empty()) {
+            const std::wstring preview = LocalSendCollapsePreview(textPayload, 60);
+            {
+                std::lock_guard lock(g_stateMutex);
+                DropSnapshot& d = g_state.drop;
+                d.active = true;
+                d.mode = DropMode::Received;
+                d.title = senderAlias.empty() ? L"Text received" : (L"Text from " + senderAlias);
+                d.subtitle = preview.empty() ? L"Click Copy to copy text" : preview;
+                d.path.clear();
+                d.link.clear();
+                d.icon = PixelsRef();
+                d.expiresAt = 1e18;
+                d.risky = false;
+                d.openArmed = false;
+                d.pinnedText = true;
+                d.copyText = textPayload;
+            }
+            if (!suppressUi) {
+                g_layoutDirty = true;
+                TriggerNudge();
+            }
+        } else if (!suppressUi) {
             g_layoutDirty = true;
             TriggerNudge();
         }
@@ -28227,18 +28591,30 @@ LocalSendCore::ServerCallbacks MakeLocalSendServerCallbacks() {
                savedPaths.size(), textPayload.empty() ? 0 : 1);
     };
     cb.onReceiveFailed = [](const std::string& sessionId, const std::wstring& reason) {
+        bool silent = false;
+        bool userCancelled = false;
         {
             std::lock_guard lock(g_stateMutex);
             if (!g_localSend.activeIncomingSessionId.empty() &&
                 g_localSend.activeIncomingSessionId != sessionId) {
                 return;
             }
+            silent = g_state.localSend.silentReceive;
+            userCancelled = g_localSend.userCancelledReceive;
             g_localSend.activeIncomingSessionId.clear();
-            g_localSend.snapshot = LocalSendSnapshot{};
+            g_localSend.userCancelledReceive = false;
+            g_localSend.lastRecvProgressMs = 0;
+            g_localSend.lastRecvFileIndex = -1;
+            g_state.localSend = LocalSendSnapshot{};
         }
-        if (!g_manuallyHidden.load() && !g_isFullscreen.load(std::memory_order_relaxed)) {
-            g_layoutDirty = true;
-            TriggerNudge();
+        const bool suppressUi = silent || g_manuallyHidden.load() ||
+                                g_isFullscreen.load(std::memory_order_relaxed);
+        if (!suppressUi) {
+            if (!userCancelled && reason != L"Transfer cancelled." && !reason.empty()) {
+                LocalTransfer::SetPill(DropMode::Error, L"Receive failed", reason, 4.0);
+            } else {
+                g_layoutDirty = true;
+            }
         }
         Wh_Log(L"LocalSend: receive failed: %s", reason.c_str());
     };
@@ -28249,13 +28625,22 @@ void ResetLocalSendSnapshotIfActive() {
     bool changed = false;
     {
         std::lock_guard lock(g_stateMutex);
-        if (g_localSend.snapshot.phase != LocalSendPhase::Idle ||
-            !g_localSend.activeIncomingSessionId.empty()) {
+        if (g_state.localSend.phase != LocalSendPhase::Idle ||
+            !g_localSend.activeIncomingSessionId.empty() ||
+            !g_localSend.stagedFiles.empty()) {
             g_localSend.activeIncomingSessionId.clear();
-            g_localSend.snapshot = LocalSendSnapshot{};
+            g_localSend.stagedFiles.clear();
+            g_localSend.activeTarget = LocalSendCore::PeerInfo{};
+            g_localSend.pendingPinFocus = false;
+            g_localSend.userCancelledReceive = false;
+            ++g_localSend.activeSendGen;
+            g_state.localSend = LocalSendSnapshot{};
             changed = true;
         }
     }
+    g_localSendDragOver = false;
+    g_localSendHoverKind = static_cast<int>(LocalSendHitKind::None);
+    g_localSendHoverPeer = -1;
     if (changed) {
         g_layoutDirty = true;
         TriggerNudge();
@@ -28470,40 +28855,584 @@ void ToggleLocalSendDropZone(HWND hwnd) {
     }
 
     bool triggerAnnounce = false;
-    bool shouldExpand = false;
     bool stateChanged = false;
     std::vector<LocalSendCore::PeerInfo> peers = g_localSend.discovery.Peers();
     {
         std::lock_guard lock(g_stateMutex);
-        auto& snap = g_localSend.snapshot;
+        auto& snap = g_state.localSend;
         if (snap.phase == LocalSendPhase::DropZone) {
-            snap.phase = LocalSendPhase::Idle;
-            snap.expiresAt = 0.0;
-            snap.peers.clear();
+            snap = LocalSendSnapshot{};
+            g_localSend.stagedFiles.clear();
+            g_localSend.activeTarget = LocalSendCore::PeerInfo{};
+            g_localSendDragOver = false;
             stateChanged = true;
         } else if (snap.phase == LocalSendPhase::Idle) {
             snap = LocalSendSnapshot{};
             snap.phase = LocalSendPhase::DropZone;
             snap.expiresAt = NowSeconds() + 60.0;
             snap.peers = std::move(peers);
+            g_localSend.stagedFiles.clear();
+            g_localSend.activeTarget = LocalSendCore::PeerInfo{};
+            g_localSendDragOver = false;
             triggerAnnounce = true;
-            shouldExpand = true;
             stateChanged = true;
-        } else {
-            // Keep active transfers/prompts intact; expand to keep them visible.
-            shouldExpand = true;
+        } else if (snap.collapsed &&
+                   (snap.phase == LocalSendPhase::Uploading || snap.phase == LocalSendPhase::Receiving)) {
+            snap.collapsed = false;
+            stateChanged = true;
         }
     }
     if (triggerAnnounce) {
         g_localSend.discovery.AnnounceNow();
     }
-    if (shouldExpand) {
-        g_clickExpanded = true;
-    }
-    if (stateChanged || shouldExpand) {
+    if (stateChanged) {
         g_layoutDirty = true;
         TriggerNudge();
     }
+}
+
+bool LocalSendIsDropZoneActive() {
+    const Settings settings = GetSettingsCopy();
+    if (!settings.localSendModule) return false;
+    std::lock_guard lock(g_stateMutex);
+    if (g_state.localSend.phase != LocalSendPhase::DropZone) return false;
+    if (g_state.localSend.expiresAt > 0.0 && NowSeconds() >= g_state.localSend.expiresAt) return false;
+    return true;
+}
+
+void LocalSendEnterDevicePicker(std::vector<LocalSendCore::FileEntry> files,
+                                std::wstring payloadSummary,
+                                std::wstring textPreview) {
+    std::vector<LocalSendCore::PeerInfo> peers = g_localSend.discovery.Peers();
+    uint64_t totalBytes = 0;
+    for (const auto& f : files) totalBytes += f.size;
+    {
+        std::lock_guard lock(g_stateMutex);
+        g_localSend.stagedFiles = std::move(files);
+        g_localSend.activeTarget = LocalSendCore::PeerInfo{};
+        LocalSendSnapshot snap;
+        snap.phase = LocalSendPhase::DevicePicker;
+        snap.peers = std::move(peers);
+        snap.peerScroll = 0;
+        snap.payloadSummary = std::move(payloadSummary);
+        snap.textPreview = std::move(textPreview);
+        snap.fileCount = static_cast<int>(g_localSend.stagedFiles.size());
+        snap.bytesTotal = totalBytes;
+        snap.expiresAt = 0.0;
+        g_state.localSend = std::move(snap);
+    }
+    g_localSendDragOver = false;
+    g_localSend.discovery.RefreshWithSubnetScan();
+    g_layoutDirty = true;
+    TriggerNudge();
+}
+
+void LocalSendOnDropPaths(const std::vector<std::wstring>& paths) {
+    std::vector<LocalSendCore::FileEntry> files;
+    std::wstring err;
+    if (!LocalSendCore::CollectDropPayload(paths, &files, &err)) {
+        {
+            std::lock_guard lock(g_stateMutex);
+            g_localSend.stagedFiles.clear();
+            g_localSend.activeTarget = LocalSendCore::PeerInfo{};
+            g_state.localSend = LocalSendSnapshot{};
+        }
+        g_localSendDragOver = false;
+        LocalTransfer::SetPill(DropMode::Error, L"Nothing to send",
+                               err.empty() ? L"No files found in the dropped items." : err, 4.0);
+        return;
+    }
+    const std::wstring summary = LocalSendCore::FormatTransferSummary(files);
+    LocalSendEnterDevicePicker(std::move(files), summary, std::wstring());
+}
+
+void LocalSendOnDropText(const std::wstring& rawText) {
+    std::wstring trimmed = rawText;
+    while (!trimmed.empty() && iswspace(trimmed.back())) {
+        trimmed.pop_back();
+    }
+    size_t start = 0;
+    while (start < trimmed.size() && iswspace(trimmed[start])) {
+        ++start;
+    }
+    if (start > 0) trimmed.erase(0, start);
+    if (trimmed.empty()) {
+        {
+            std::lock_guard lock(g_stateMutex);
+            g_localSend.stagedFiles.clear();
+            g_localSend.activeTarget = LocalSendCore::PeerInfo{};
+            g_state.localSend = LocalSendSnapshot{};
+        }
+        g_localSendDragOver = false;
+        LocalTransfer::SetPill(DropMode::Error, L"Nothing to send", L"The dropped text is empty.", 4.0);
+        return;
+    }
+    const std::string utf8 = LocalSendCore::ToUtf8(trimmed);
+    LocalSendCore::FileEntry entry;
+    entry.id = "f1";
+    entry.fileName = "message.txt";
+    entry.fileType = "text/plain";
+    entry.isText = true;
+    entry.preview = utf8;
+    entry.size = utf8.size();
+    const std::wstring summary =
+        L"Text message (" + LocalSendCore::detail::FormatByteCount(entry.size) + L")";
+    const std::wstring preview = LocalSendCollapsePreview(trimmed, 60);
+    LocalSendEnterDevicePicker({std::move(entry)}, summary, preview);
+}
+
+void LocalSendRefreshPeersIfNeeded(double now) {
+    static double s_lastRefresh = 0.0;
+    if (now - s_lastRefresh < 0.5) return;
+    LocalSendPhase phase = LocalSendPhase::Idle;
+    {
+        std::lock_guard lock(g_stateMutex);
+        phase = g_state.localSend.phase;
+    }
+    if (phase != LocalSendPhase::DropZone && phase != LocalSendPhase::DevicePicker) {
+        return;
+    }
+    s_lastRefresh = now;
+    std::vector<LocalSendCore::PeerInfo> peers = g_localSend.discovery.Peers();
+    std::lock_guard lock(g_stateMutex);
+    auto& snap = g_state.localSend;
+    if (snap.phase != LocalSendPhase::DropZone && snap.phase != LocalSendPhase::DevicePicker) {
+        return;
+    }
+    bool changed = (peers.size() != snap.peers.size());
+    if (!changed) {
+        for (size_t i = 0; i < peers.size(); ++i) {
+            if (peers[i].ip != snap.peers[i].ip ||
+                peers[i].port != snap.peers[i].port ||
+                peers[i].fingerprint != snap.peers[i].fingerprint ||
+                peers[i].alias != snap.peers[i].alias ||
+                peers[i].deviceType != snap.peers[i].deviceType ||
+                peers[i].protocol != snap.peers[i].protocol) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed) {
+        snap.peers = std::move(peers);
+        const int maxScroll = std::max(0, static_cast<int>(snap.peers.size()) - LocalSendLayout::kVisiblePeers);
+        snap.peerScroll = std::clamp(snap.peerScroll, 0, maxScroll);
+        g_layoutDirty = true;
+    }
+}
+
+void BeginLocalSendPinSession(HWND hwnd) {
+    if (!hwnd) return;
+    if (!g_localSendPinFocusOpen.load()) {
+        HWND previous = GetForegroundWindow();
+        g_localSendPinPrevForeground = (previous && previous != hwnd) ? previous : nullptr;
+        g_localSendPinFocusOpen.store(true);
+    }
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_NOACTIVATE) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
+    }
+    if (!IsWindowVisible(hwnd)) {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    ForceForeground(hwnd);
+    g_layoutDirty = true;
+}
+
+void EndLocalSendPinSession(HWND hwnd) {
+    if (!g_localSendPinFocusOpen.exchange(false)) return;
+    HWND previous = g_localSendPinPrevForeground;
+    g_localSendPinPrevForeground = nullptr;
+    if (!hwnd) return;
+    const bool hadFocus = (GetForegroundWindow() == hwnd);
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+    if (hadFocus && previous && IsWindow(previous) && IsWindowVisible(previous)) {
+        SetForegroundWindow(previous);
+    }
+    g_layoutDirty = true;
+}
+
+void StartLocalSendToPeer(const LocalSendCore::PeerInfo& target, const std::string& pin) {
+    std::vector<LocalSendCore::FileEntry> files;
+    std::wstring summary;
+    uint64_t totalBytes = 0;
+    uint64_t sendGen = 0;
+    const bool hadPinAttempt = !pin.empty();
+    {
+        std::lock_guard lock(g_stateMutex);
+        if (g_localSend.stagedFiles.empty()) {
+            g_state.localSend = LocalSendSnapshot{};
+            return;
+        }
+        files = g_localSend.stagedFiles;
+        summary = g_state.localSend.payloadSummary;
+        for (const auto& f : files) totalBytes += f.size;
+        g_localSend.activeTarget = target;
+        sendGen = ++g_localSend.activeSendGen;
+        g_localSend.lastSendProgressMs = 0;
+        g_localSend.lastSendFileIndex = -1;
+        g_localSend.pendingPinFocus = false;
+        auto& snap = g_state.localSend;
+        snap.phase = LocalSendPhase::Preparing;
+        snap.activePeerAlias = target.alias.empty() ? SharedJson::FromUtf8(target.ip) : SharedJson::FromUtf8(target.alias);
+        snap.activePeerType = SharedJson::FromUtf8(target.deviceType);
+        snap.payloadSummary = summary;
+        snap.currentFileName.clear();
+        snap.currentFileIndex = 0;
+        snap.fileCount = static_cast<int>(files.size());
+        snap.bytesTransferred = 0;
+        snap.bytesTotal = totalBytes;
+        snap.speedBps = 0.0;
+        snap.pinError.clear();
+        snap.pinBuffer.clear();
+        snap.expiresAt = 0.0;
+        snap.collapsed = false;
+        snap.silentReceive = false;
+    }
+
+    const LocalSendCore::PeerInfo self = BuildLocalSendSelfInfo();
+    LocalSendCore::SendCallbacks cb;
+    cb.onProgress = [sendGen](const std::wstring& fileName, int fileIndex, int fileCount,
+                              uint64_t done, uint64_t total, double speedBps) {
+        const uint64_t nowMs = GetTickCount64();
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (g_localSend.activeSendGen != sendGen) return;
+            auto& snap = g_state.localSend;
+            const bool first = (snap.phase != LocalSendPhase::Uploading);
+            const bool fileChanged = (fileIndex != g_localSend.lastSendFileIndex);
+            const bool complete = (total > 0 && done >= total);
+            if (!first && !fileChanged && !complete &&
+                (nowMs - g_localSend.lastSendProgressMs) < 55) {
+                return;
+            }
+            g_localSend.lastSendProgressMs = nowMs;
+            g_localSend.lastSendFileIndex = fileIndex;
+            snap.phase = LocalSendPhase::Uploading;
+            snap.currentFileName = fileName;
+            snap.currentFileIndex = fileIndex;
+            snap.fileCount = fileCount;
+            snap.bytesTransferred = done;
+            snap.bytesTotal = total;
+            snap.speedBps = speedBps;
+            snap.expiresAt = 0.0;
+        }
+        g_layoutDirty = true;
+    };
+    cb.onPinRequired = [sendGen, hadPinAttempt]() {
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (g_localSend.activeSendGen != sendGen) return;
+            auto& snap = g_state.localSend;
+            snap.phase = LocalSendPhase::PinPrompt;
+            snap.pinBuffer.clear();
+            snap.pinError = hadPinAttempt ? L"Incorrect PIN" : L"";
+            snap.expiresAt = 0.0;
+            snap.collapsed = false;
+            g_localSend.pendingPinFocus = true;
+        }
+        g_layoutDirty = true;
+        TriggerNudge();
+    };
+    cb.onSuccess = [sendGen](const std::wstring& doneSummary) {
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (g_localSend.activeSendGen != sendGen) return;
+            g_localSend.stagedFiles.clear();
+            g_localSend.activeTarget = LocalSendCore::PeerInfo{};
+            g_localSend.pendingPinFocus = false;
+            g_state.localSend = LocalSendSnapshot{};
+        }
+        LocalTransfer::SetPill(DropMode::Info, L"Sent",
+                               doneSummary.empty() ? L"Transfer complete" : doneSummary, 4.0);
+    };
+    cb.onFailure = [sendGen](const std::wstring& reason) {
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (g_localSend.activeSendGen != sendGen) return;
+            g_localSend.stagedFiles.clear();
+            g_localSend.activeTarget = LocalSendCore::PeerInfo{};
+            g_localSend.pendingPinFocus = false;
+            g_state.localSend = LocalSendSnapshot{};
+        }
+        if (reason == L"Transfer cancelled.") {
+            LocalTransfer::SetPill(DropMode::Info, L"Cancelled", L"Transfer cancelled", 4.0);
+        } else {
+            LocalTransfer::SetPill(DropMode::Error, L"Send failed",
+                                   reason.empty() ? L"Transfer failed" : reason, 4.0);
+        }
+    };
+
+    bool started = false;
+    {
+        std::lock_guard lock(g_localSend.lifecycleMu);
+        if (g_localSendLifecycleReady.load(std::memory_order_acquire) && g_localSend.sendClient) {
+            started = g_localSend.sendClient->StartSend(self, target, files, pin, std::move(cb));
+        }
+    }
+    if (!started) {
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (g_localSend.activeSendGen == sendGen) {
+                g_localSend.stagedFiles.clear();
+                g_localSend.activeTarget = LocalSendCore::PeerInfo{};
+                g_state.localSend = LocalSendSnapshot{};
+            }
+        }
+        LocalTransfer::SetPill(DropMode::Error, L"Send failed", L"LocalSend service is not ready.", 4.0);
+        return;
+    }
+    g_layoutDirty = true;
+    TriggerNudge();
+}
+
+void HandleLocalSendClick(HWND hwnd, int xPos, int yPos) {
+    int peerIdx = -1;
+    const LocalSendHitKind hit = LocalSendHitAt(xPos, yPos, &peerIdx);
+    switch (hit) {
+        case LocalSendHitKind::Close:
+            EndLocalSendPinSession(hwnd);
+            ResetLocalSendSnapshotIfActive();
+            return;
+        case LocalSendHitKind::Refresh:
+        case LocalSendHitKind::Retry:
+            g_localSend.discovery.RefreshWithSubnetScan();
+            {
+                std::vector<LocalSendCore::PeerInfo> peers = g_localSend.discovery.Peers();
+                std::lock_guard lock(g_stateMutex);
+                if (g_state.localSend.phase == LocalSendPhase::DevicePicker) {
+                    g_state.localSend.peers = std::move(peers);
+                    g_state.localSend.peerScroll = 0;
+                }
+            }
+            g_layoutDirty = true;
+            return;
+        case LocalSendHitKind::PeerRow: {
+            LocalSendCore::PeerInfo chosen;
+            bool found = false;
+            {
+                std::lock_guard lock(g_stateMutex);
+                if (g_state.localSend.phase == LocalSendPhase::DevicePicker &&
+                    peerIdx >= 0 && peerIdx < static_cast<int>(g_state.localSend.peers.size())) {
+                    chosen = g_state.localSend.peers[static_cast<size_t>(peerIdx)];
+                    found = true;
+                }
+            }
+            if (found) {
+                StartLocalSendToPeer(chosen, std::string());
+            }
+            return;
+        }
+        case LocalSendHitKind::PinBox:
+            BeginLocalSendPinSession(hwnd);
+            return;
+        case LocalSendHitKind::PinSend: {
+            LocalSendCore::PeerInfo target;
+            std::string pinUtf8;
+            bool valid = false;
+            {
+                std::lock_guard lock(g_stateMutex);
+                if (g_state.localSend.phase == LocalSendPhase::PinPrompt &&
+                    !g_localSend.activeTarget.ip.empty()) {
+                    target = g_localSend.activeTarget;
+                    pinUtf8 = LocalSendCore::ToUtf8(g_state.localSend.pinBuffer);
+                    valid = true;
+                }
+            }
+            if (valid) {
+                EndLocalSendPinSession(hwnd);
+                StartLocalSendToPeer(target, pinUtf8);
+            }
+            return;
+        }
+        case LocalSendHitKind::Accept: {
+            std::string sid;
+            {
+                std::lock_guard lock(g_stateMutex);
+                if (g_state.localSend.phase == LocalSendPhase::IncomingPrompt) {
+                    sid = g_localSend.activeIncomingSessionId;
+                }
+            }
+            if (!sid.empty()) {
+                g_localSend.server.RespondToPrompt(sid, true);
+            }
+            return;
+        }
+        case LocalSendHitKind::Decline: {
+            std::string sid;
+            {
+                std::lock_guard lock(g_stateMutex);
+                if (g_state.localSend.phase == LocalSendPhase::IncomingPrompt) {
+                    sid = g_localSend.activeIncomingSessionId;
+                    g_localSend.userCancelledReceive = true;
+                    g_localSend.activeIncomingSessionId.clear();
+                    g_state.localSend = LocalSendSnapshot{};
+                }
+            }
+            if (!sid.empty()) {
+                g_localSend.server.RespondToPrompt(sid, false);
+            }
+            g_layoutDirty = true;
+            return;
+        }
+        case LocalSendHitKind::Cancel: {
+            LocalSendPhase phase = LocalSendPhase::Idle;
+            {
+                std::lock_guard lock(g_stateMutex);
+                phase = g_state.localSend.phase;
+                if (phase == LocalSendPhase::Receiving) {
+                    g_localSend.userCancelledReceive = true;
+                    g_localSend.activeIncomingSessionId.clear();
+                    g_state.localSend = LocalSendSnapshot{};
+                } else if (phase == LocalSendPhase::Preparing || phase == LocalSendPhase::Uploading) {
+                    ++g_localSend.activeSendGen;
+                    g_localSend.stagedFiles.clear();
+                    g_localSend.activeTarget = LocalSendCore::PeerInfo{};
+                    g_state.localSend = LocalSendSnapshot{};
+                }
+            }
+            if (phase == LocalSendPhase::Receiving) {
+                g_localSend.server.CancelActiveSession();
+                LocalTransfer::SetPill(DropMode::Info, L"Cancelled", L"Receive cancelled", 4.0);
+            } else if (phase == LocalSendPhase::Preparing || phase == LocalSendPhase::Uploading) {
+                {
+                    std::lock_guard lock(g_localSend.lifecycleMu);
+                    if (g_localSend.sendClient) {
+                        g_localSend.sendClient->Cancel();
+                    }
+                }
+                LocalTransfer::SetPill(DropMode::Info, L"Cancelled", L"Transfer cancelled", 4.0);
+            }
+            g_layoutDirty = true;
+            return;
+        }
+        case LocalSendHitKind::ToggleCollapse: {
+            std::lock_guard lock(g_stateMutex);
+            if (g_state.localSend.phase == LocalSendPhase::Uploading ||
+                g_state.localSend.phase == LocalSendPhase::Receiving) {
+                g_state.localSend.collapsed = !g_state.localSend.collapsed;
+                g_layoutDirty = true;
+            }
+            return;
+        }
+        case LocalSendHitKind::None:
+        default:
+            return;
+    }
+}
+
+bool HandleLocalSendKeyDown(HWND hwnd, WPARAM vk) {
+    LocalSendPhase phase = LocalSendPhase::Idle;
+    bool pinnedText = false;
+    {
+        std::lock_guard lock(g_stateMutex);
+        phase = g_state.localSend.phase;
+        pinnedText = g_state.drop.active && g_state.drop.pinnedText;
+    }
+
+    if (vk == VK_ESCAPE) {
+        if (phase == LocalSendPhase::DropZone ||
+            phase == LocalSendPhase::DevicePicker ||
+            phase == LocalSendPhase::PinPrompt) {
+            EndLocalSendPinSession(hwnd);
+            ResetLocalSendSnapshotIfActive();
+            return true;
+        }
+        if (pinnedText) {
+            {
+                std::lock_guard lock(g_stateMutex);
+                g_state.drop.active = false;
+                g_state.drop.pinnedText = false;
+                g_state.drop.copyText.clear();
+            }
+            g_layoutDirty = true;
+            return true;
+        }
+        return false;
+    }
+
+    if (phase != LocalSendPhase::PinPrompt || !g_localSendPinFocusOpen.load()) {
+        return false;
+    }
+
+    if (vk == VK_BACK) {
+        std::lock_guard lock(g_stateMutex);
+        if (!g_state.localSend.pinBuffer.empty()) {
+            g_state.localSend.pinBuffer.pop_back();
+            if (!g_state.localSend.pinBuffer.empty() &&
+                IS_HIGH_SURROGATE(g_state.localSend.pinBuffer.back())) {
+                g_state.localSend.pinBuffer.pop_back();
+            }
+            g_state.localSend.pinError.clear();
+            g_layoutDirty = true;
+        }
+        return true;
+    }
+    if (vk == VK_RETURN) {
+        LocalSendCore::PeerInfo target;
+        std::string pinUtf8;
+        bool valid = false;
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (g_state.localSend.phase == LocalSendPhase::PinPrompt &&
+                !g_localSend.activeTarget.ip.empty()) {
+                target = g_localSend.activeTarget;
+                pinUtf8 = LocalSendCore::ToUtf8(g_state.localSend.pinBuffer);
+                valid = true;
+            }
+        }
+        if (valid) {
+            EndLocalSendPinSession(hwnd);
+            StartLocalSendToPeer(target, pinUtf8);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool HandleLocalSendChar(wchar_t ch) {
+    if (!g_localSendPinFocusOpen.load()) return false;
+    if (ch < 0x20 || ch == 0x7F) return true;  // control chars handled in WM_KEYDOWN
+    std::lock_guard lock(g_stateMutex);
+    if (g_state.localSend.phase != LocalSendPhase::PinPrompt) return false;
+    if (g_state.localSend.pinBuffer.size() < 32) {
+        g_state.localSend.pinBuffer.push_back(ch);
+        g_state.localSend.pinError.clear();
+        g_layoutDirty = true;
+    }
+    return true;
+}
+
+bool HandleLocalSendWheel(int delta, int clientX, int clientY) {
+    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+    if (g_localSendHit.phase != LocalSendPhase::DevicePicker ||
+        !LocalSendClientToLocal(clientX, clientY, &x, &y, &w, &h)) {
+        return false;
+    }
+    static int s_lsWheelAccum = 0;
+    static ULONGLONG s_lsLastWheelTick = 0;
+    const ULONGLONG nowTick = GetTickCount64();
+    if (nowTick - s_lsLastWheelTick > 220 ||
+        (s_lsWheelAccum != 0 && ((delta > 0) != (s_lsWheelAccum > 0)))) {
+        s_lsWheelAccum = 0;
+    }
+    s_lsLastWheelTick = nowTick;
+    s_lsWheelAccum += delta;
+    const int steps = std::abs(s_lsWheelAccum) / WHEEL_DELTA;
+    if (steps > 0) {
+        const int dir = s_lsWheelAccum > 0 ? -1 : 1;
+        s_lsWheelAccum -= (s_lsWheelAccum > 0 ? 1 : -1) * steps * WHEEL_DELTA;
+        std::lock_guard lock(g_stateMutex);
+        if (g_state.localSend.phase == LocalSendPhase::DevicePicker) {
+            const int maxScroll =
+                std::max(0, static_cast<int>(g_state.localSend.peers.size()) - LocalSendLayout::kVisiblePeers);
+            g_state.localSend.peerScroll =
+                std::clamp(g_state.localSend.peerScroll + dir * steps, 0, maxScroll);
+            g_layoutDirty = true;
+        }
+    }
+    return true;
 }
 
 // "Ctrl+Alt+M" for a menu label.
@@ -31158,6 +32087,9 @@ class Renderer {
             case IslandKind::Lookup:
                 DrawLookup(state, unscaledRect, settings, now);
                 break;
+            case IslandKind::LocalSend:
+                DrawLocalSend(state, unscaledRect, settings, now);
+                break;
             case IslandKind::SongId:
                 DrawSongId(state, unscaledRect, settings, now);
                 break;
@@ -32857,7 +33789,12 @@ class Renderer {
 
         const int buttons = DropButtonCount(d);
         const float tx = badge.right + 12.0f;
-        const float textRight = buttons ? rect.left + DropLayout::BtnLeft(w, buttons, 0) - 10.0f : rect.right - 16.0f;
+        float firstBtnLeft = w - 16.0f;
+        if (buttons > 0) {
+            float dummyW = 0.0f;
+            DropLayout::BtnSpan(w, buttons, d.pinnedText, 0, &firstBtnLeft, &dummyW);
+        }
+        const float textRight = buttons ? rect.left + firstBtnLeft - 10.0f : rect.right - 16.0f;
         textBrush_->SetOpacity(0.97f);
         DrawLine(d.title, textFormat_.Get(), tx, textRight - tx, cy - 9.0f, textBrush_.Get());
         mutedBrush_->SetOpacity(0.78f);
@@ -32865,19 +33802,609 @@ class Renderer {
 
 
         static const wchar_t* kThree[] = {L"Copy", L"Open", L"Show"};
+        static const wchar_t* kPinnedTwo[] = {L"Copy", L"\u00D7"};
         for (int i = 0; i < buttons; ++i) {
-            const float left = rect.left + DropLayout::BtnLeft(w, buttons, i);
-            const D2D1_RECT_F b = D2D1::RectF(left, cy - DropLayout::kBtnH * 0.5f, left + DropLayout::kBtnW,
+            float relLeft = 0.0f;
+            float btnW = DropLayout::kBtnW;
+            DropLayout::BtnSpan(w, buttons, d.pinnedText, i, &relLeft, &btnW);
+            const float left = rect.left + relLeft;
+            const D2D1_RECT_F b = D2D1::RectF(left, cy - DropLayout::kBtnH * 0.5f, left + btnW,
                                               cy + DropLayout::kBtnH * 0.5f);
             ID2D1SolidColorBrush* fill = i == 0 ? AcquireBrush(WithAlpha(material_.accent, 0.24f))
                                                 : raisedStrongBrush_.Get();
             if (fill) target_->FillRoundedRectangle(D2D1::RoundedRect(b, 10.0f, 10.0f), fill);
-            const wchar_t* label = Loc(buttons == 1 ? (d.link.rfind(L"steam://", 0) == 0 ? L"Play" : L"Open") : kThree[i]);
+            const wchar_t* label = d.pinnedText
+                                       ? (i == 0 ? Loc(kPinnedTwo[0]) : kPinnedTwo[1])
+                                       : Loc(buttons == 1 ? (d.link.rfind(L"steam://", 0) == 0 ? L"Play" : L"Open") : kThree[i]);
             if (boldTextFormat_) {
                 textBrush_->SetOpacity(0.96f);
                 target_->DrawTextW(label, static_cast<UINT32>(wcslen(label)), boldTextFormat_.Get(), b,
                                    textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
+        }
+        textBrush_->SetOpacity(0.96f);
+        mutedBrush_->SetOpacity(0.75f);
+    }
+
+    // ── LocalSend procedural artwork and panel ───────────────────────────────
+    void DrawLocalSendLogo(D2D1_RECT_F box, float alpha = 1.0f) {
+        const float cx = (box.left + box.right) * 0.5f;
+        const float cy = (box.top + box.bottom) * 0.5f;
+        const float s = std::min(box.right - box.left, box.bottom - box.top);
+        if (s < 6.0f) return;
+
+        D2D1_MATRIX_3X2_F oldXform;
+        target_->GetTransform(&oldXform);
+        target_->SetTransform(D2D1::Matrix3x2F::Rotation(45.0f, D2D1::Point2F(cx, cy)) * oldXform);
+
+        ID2D1SolidColorBrush* accent = AcquireBrush(WithAlpha(material_.accent, 0.92f * alpha));
+        ID2D1SolidColorBrush* accentSoft = AcquireBrush(WithAlpha(material_.accent, 0.26f * alpha));
+        ID2D1SolidColorBrush* core = AcquireBrush(WithAlpha(
+            material_.onDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f)
+                             : material_.textPrimary, 0.90f * alpha));
+
+        const float outerHalf = s * 0.34f;
+        const float midHalf = s * 0.22f;
+        const float innerHalf = s * 0.095f;
+        const float stroke = std::max(1.2f, s * 0.075f);
+        const D2D1_RECT_F outerR = D2D1::RectF(cx - outerHalf, cy - outerHalf, cx + outerHalf, cy + outerHalf);
+        const D2D1_RECT_F midR = D2D1::RectF(cx - midHalf, cy - midHalf, cx + midHalf, cy + midHalf);
+        const D2D1_RECT_F innerR = D2D1::RectF(cx - innerHalf, cy - innerHalf, cx + innerHalf, cy + innerHalf);
+
+        if (accentSoft) {
+            target_->FillRoundedRectangle(D2D1::RoundedRect(outerR, s * 0.09f, s * 0.09f), accentSoft);
+        }
+        if (accent) {
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(outerR, s * 0.09f, s * 0.09f), accent, stroke);
+            // Offset concentric diamond petals matching LocalSend's swirl mark.
+            const float petal = s * 0.068f;
+            const float dist = s * 0.24f;
+            const D2D1_POINT_2F pts[4] = {
+                D2D1::Point2F(cx, cy - dist),
+                D2D1::Point2F(cx + dist, cy),
+                D2D1::Point2F(cx, cy + dist),
+                D2D1::Point2F(cx - dist, cy),
+            };
+            for (const auto& pt : pts) {
+                target_->FillEllipse(D2D1::Ellipse(pt, petal, petal), accent);
+            }
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(midR, s * 0.06f, s * 0.06f), accent, stroke * 0.85f);
+        }
+        if (core) {
+            target_->FillRoundedRectangle(D2D1::RoundedRect(innerR, s * 0.025f, s * 0.025f), core);
+        }
+
+        target_->SetTransform(oldXform);
+    }
+
+    void DrawLocalSendDeviceIcon(const std::wstring& deviceType, D2D1_RECT_F box, ID2D1Brush* brush) {
+        if (!brush) return;
+        const float cx = (box.left + box.right) * 0.5f;
+        const float cy = (box.top + box.bottom) * 0.5f;
+        const float s = std::min(box.right - box.left, box.bottom - box.top);
+        if (s < 6.0f) return;
+        const float stroke = std::max(1.25f, s * 0.082f);
+        ID2D1StrokeStyle* round = RoundStroke();
+        const std::wstring dt = ToLowerCopy(deviceType);
+
+        if (dt == L"mobile") {
+            const float pw = s * 0.44f;
+            const float ph = s * 0.72f;
+            const D2D1_RECT_F phone = D2D1::RectF(cx - pw * 0.5f, cy - ph * 0.5f, cx + pw * 0.5f, cy + ph * 0.5f);
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(phone, s * 0.08f, s * 0.08f), brush, stroke, round);
+            target_->DrawLine(D2D1::Point2F(cx - pw * 0.16f, phone.top + ph * 0.14f),
+                              D2D1::Point2F(cx + pw * 0.16f, phone.top + ph * 0.14f), brush, stroke * 0.8f, round);
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, phone.bottom - ph * 0.14f), stroke * 0.65f, stroke * 0.65f), brush);
+        } else if (dt == L"web") {
+            const float r = s * 0.34f;
+            target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), brush, stroke, round);
+            target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.48f, r), brush, stroke * 0.85f, round);
+            target_->DrawLine(D2D1::Point2F(cx - r, cy), D2D1::Point2F(cx + r, cy), brush, stroke * 0.85f, round);
+        } else if (dt == L"headless") {
+            const float bw = s * 0.72f;
+            const float bh = s * 0.56f;
+            const D2D1_RECT_F term = D2D1::RectF(cx - bw * 0.5f, cy - bh * 0.5f, cx + bw * 0.5f, cy + bh * 0.5f);
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(term, s * 0.08f, s * 0.08f), brush, stroke, round);
+            target_->DrawLine(D2D1::Point2F(term.left + bw * 0.22f, cy - bh * 0.15f),
+                              D2D1::Point2F(term.left + bw * 0.40f, cy), brush, stroke * 0.9f, round);
+            target_->DrawLine(D2D1::Point2F(term.left + bw * 0.40f, cy),
+                              D2D1::Point2F(term.left + bw * 0.22f, cy + bh * 0.15f), brush, stroke * 0.9f, round);
+            target_->DrawLine(D2D1::Point2F(term.left + bw * 0.48f, cy + bh * 0.16f),
+                              D2D1::Point2F(term.left + bw * 0.74f, cy + bh * 0.16f), brush, stroke * 0.9f, round);
+        } else if (dt == L"server") {
+            const float bw = s * 0.70f;
+            const float bh = s * 0.24f;
+            const D2D1_RECT_F r1 = D2D1::RectF(cx - bw * 0.5f, cy - bh - s * 0.05f, cx + bw * 0.5f, cy - s * 0.05f);
+            const D2D1_RECT_F r2 = D2D1::RectF(cx - bw * 0.5f, cy + s * 0.05f, cx + bw * 0.5f, cy + bh + s * 0.05f);
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(r1, s * 0.05f, s * 0.05f), brush, stroke, round);
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(r2, s * 0.05f, s * 0.05f), brush, stroke, round);
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r1.right - s * 0.12f, (r1.top + r1.bottom) * 0.5f), stroke * 0.65f, stroke * 0.65f), brush);
+            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r2.right - s * 0.12f, (r2.top + r2.bottom) * 0.5f), stroke * 0.65f, stroke * 0.65f), brush);
+        } else {
+            // desktop (default)
+            const float mw = s * 0.74f;
+            const float mh = s * 0.50f;
+            const D2D1_RECT_F mon = D2D1::RectF(cx - mw * 0.5f, cy - mh * 0.62f, cx + mw * 0.5f, cy + mh * 0.38f);
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(mon, s * 0.08f, s * 0.08f), brush, stroke, round);
+            target_->DrawLine(D2D1::Point2F(cx, mon.bottom), D2D1::Point2F(cx, mon.bottom + s * 0.15f), brush, stroke, round);
+            target_->DrawLine(D2D1::Point2F(cx - s * 0.19f, mon.bottom + s * 0.15f),
+                              D2D1::Point2F(cx + s * 0.19f, mon.bottom + s * 0.15f), brush, stroke, round);
+        }
+    }
+
+    void DrawLocalSendCloseGlyph(D2D1_RECT_F box, ID2D1Brush* brush) {
+        if (!brush) return;
+        const float cx = (box.left + box.right) * 0.5f;
+        const float cy = (box.top + box.bottom) * 0.5f;
+        const float d = std::min(box.right - box.left, box.bottom - box.top) * 0.21f;
+        ID2D1StrokeStyle* round = RoundStroke();
+        target_->DrawLine(D2D1::Point2F(cx - d, cy - d), D2D1::Point2F(cx + d, cy + d), brush, 1.5f, round);
+        target_->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx - d, cy + d), brush, 1.5f, round);
+    }
+
+    void DrawLocalSendRefreshGlyph(D2D1_RECT_F box, ID2D1Brush* brush) {
+        if (!brush || !d2dFactory_) return;
+        const float cx = (box.left + box.right) * 0.5f;
+        const float cy = (box.top + box.bottom) * 0.5f;
+        const float r = std::min(box.right - box.left, box.bottom - box.top) * 0.24f;
+        ID2D1StrokeStyle* round = RoundStroke();
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            const float a0 = -0.35f;
+            const float a1 = 4.65f;
+            sink->BeginFigure(D2D1::Point2F(cx + r * std::cos(a0), cy + r * std::sin(a0)), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(cx + r * std::cos(a1), cy + r * std::sin(a1)),
+                D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            target_->DrawGeometry(geo.Get(), brush, 1.45f, round);
+            const D2D1_POINT_2F tip = D2D1::Point2F(cx + r * std::cos(a0), cy + r * std::sin(a0));
+            target_->DrawLine(tip, D2D1::Point2F(tip.x - r * 0.52f, tip.y - r * 0.14f), brush, 1.45f, round);
+            target_->DrawLine(tip, D2D1::Point2F(tip.x + r * 0.06f, tip.y - r * 0.54f), brush, 1.45f, round);
+        }
+    }
+
+    void DrawLocalSendButton(D2D1_RECT_F b, const wchar_t* label, bool accent, bool hovered, float radius = 10.0f) {
+        ID2D1SolidColorBrush* fill = accent
+            ? AcquireBrush(WithAlpha(material_.accent, hovered ? 0.34f : 0.24f))
+            : (hovered ? AcquireBrush(WithAlpha(material_.textPrimary, material_.onDark ? 0.18f : 0.14f))
+                       : raisedStrongBrush_.Get());
+        if (fill) {
+            target_->FillRoundedRectangle(D2D1::RoundedRect(b, radius, radius), fill);
+        }
+        if (boldTextFormat_ && label) {
+            textBrush_->SetOpacity(0.96f);
+            target_->DrawTextW(label, static_cast<UINT32>(wcslen(label)), boldTextFormat_.Get(), b,
+                               textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    void DrawLocalSendIconButton(D2D1_RECT_F b, bool hovered, bool isRefresh) {
+        if (hovered && raisedStrongBrush_) {
+            target_->FillRoundedRectangle(D2D1::RoundedRect(b, 8.0f, 8.0f), raisedStrongBrush_.Get());
+        } else if (raisedBrush_) {
+            target_->FillRoundedRectangle(D2D1::RoundedRect(b, 8.0f, 8.0f), raisedBrush_.Get());
+        }
+        mutedBrush_->SetOpacity(hovered ? 0.96f : 0.78f);
+        if (isRefresh) {
+            DrawLocalSendRefreshGlyph(b, mutedBrush_.Get());
+        } else {
+            DrawLocalSendCloseGlyph(b, mutedBrush_.Get());
+        }
+        mutedBrush_->SetOpacity(0.75f);
+    }
+
+    void DrawLocalSendProgressRing(D2D1_POINT_2F c, float r, float frac, float stroke) {
+        ID2D1StrokeStyle* round = RoundStroke();
+        if (raisedStrongBrush_) {
+            target_->DrawEllipse(D2D1::Ellipse(c, r, r), raisedStrongBrush_.Get(), stroke, round);
+        }
+        const float clamped = Clamp(frac, 0.0f, 1.0f);
+        if (clamped <= 0.005f) return;
+        ID2D1SolidColorBrush* accent = accentBrush_.Get();
+        if (!accent) return;
+        accent->SetOpacity(0.96f);
+        if (clamped >= 0.999f) {
+            target_->DrawEllipse(D2D1::Ellipse(c, r, r), accent, stroke, round);
+        } else if (d2dFactory_) {
+            const float startA = -1.5707963f;
+            const float endA = startA + clamped * 6.2831853f;
+            ComPtr<ID2D1PathGeometry> geo;
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(c.x + r * std::cos(startA), c.y + r * std::sin(startA)),
+                                  D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(c.x + r * std::cos(endA), c.y + r * std::sin(endA)),
+                    D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    clamped > 0.5f ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+                target_->DrawGeometry(geo.Get(), accent, stroke, round);
+            }
+        }
+        accent->SetOpacity(1.0f);
+    }
+
+    void DrawLocalSend(const SharedState& state, D2D1_RECT_F rect, const Settings& settings, double now) {
+        (void)settings;
+        const LocalSendSnapshot& ls = state.localSend;
+        const float w = rect.right - rect.left;
+        const float h = rect.bottom - rect.top;
+        if (w < 60.0f || h < 24.0f) return;
+
+        g_localSendHit.rect = rect;
+        g_localSendHit.scale = CurrentSettings()->sizeScale;
+        g_localSendHit.stamp = GetTickCount64();
+        g_localSendHit.phase = ls.phase;
+        g_localSendHit.collapsed = ls.collapsed;
+        g_localSendHit.peerCount = static_cast<int>(ls.peers.size());
+        g_localSendHit.peerScroll = ls.peerScroll;
+
+        const auto L = [&](D2D1_RECT_F r) {
+            return D2D1::RectF(rect.left + r.left, rect.top + r.top, rect.left + r.right, rect.top + r.bottom);
+        };
+        const auto hoverKind = static_cast<LocalSendHitKind>(g_localSendHoverKind.load(std::memory_order_relaxed));
+        const int hoverPeer = g_localSendHoverPeer.load(std::memory_order_relaxed);
+        const float cy = (rect.top + rect.bottom) * 0.5f;
+
+        auto drawBoldLeft = [&](const std::wstring& s, float x, float width, float centerY, ID2D1SolidColorBrush* br) {
+            if (!boldTextFormat_) return;
+            boldTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            DrawLine(s, boldTextFormat_.Get(), x, width, centerY, br);
+            boldTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        };
+
+        // Compact progress ring pill when collapsed during Uploading / Receiving.
+        if ((ls.phase == LocalSendPhase::Uploading || ls.phase == LocalSendPhase::Receiving) && h < 52.0f) {
+            const float frac = ls.bytesTotal > 0 ? Clamp(static_cast<float>(double(ls.bytesTransferred) / double(ls.bytesTotal)), 0.0f, 1.0f) : 0.0f;
+            const int pct = static_cast<int>(std::lround(frac * 100.0f));
+            DrawLocalSendProgressRing(D2D1::Point2F(rect.left + 21.0f, cy), 9.5f, frac, 2.6f);
+            wchar_t pctBuf[16] = {};
+            swprintf_s(pctBuf, L"%d%%", pct);
+            if (boldTextFormat_) {
+                textBrush_->SetOpacity(0.96f);
+                const D2D1_RECT_F pctBox = D2D1::RectF(rect.left + 35.0f, rect.top, rect.right - 10.0f, rect.bottom);
+                target_->DrawTextW(pctBuf, static_cast<UINT32>(wcslen(pctBuf)), boldTextFormat_.Get(), pctBox,
+                                   textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            textBrush_->SetOpacity(0.96f);
+            mutedBrush_->SetOpacity(0.75f);
+            return;
+        }
+
+        switch (ls.phase) {
+            case LocalSendPhase::DropZone: {
+                if (h < 60.0f || w < 180.0f) break;
+                const bool dragging = g_localSendDragOver.load(std::memory_order_relaxed);
+                const D2D1_RECT_F zone = D2D1::RectF(rect.left + 10.0f, rect.top + 10.0f, rect.right - 10.0f, rect.bottom - 10.0f);
+                if (dragging) {
+                    if (ID2D1SolidColorBrush* glow = AcquireBrush(WithAlpha(material_.accent, 0.12f))) {
+                        target_->FillRoundedRectangle(D2D1::RoundedRect(zone, 14.0f, 14.0f), glow);
+                    }
+                }
+                if (d2dFactory_) {
+                    ComPtr<ID2D1StrokeStyle> dashStyle;
+                    D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties();
+                    props.dashStyle = D2D1_DASH_STYLE_DASH;
+                    props.dashCap = D2D1_CAP_STYLE_ROUND;
+                    if (SUCCEEDED(d2dFactory_->CreateStrokeStyle(props, nullptr, 0, &dashStyle))) {
+                        ID2D1SolidColorBrush* dash = AcquireBrush(dragging
+                            ? WithAlpha(material_.accent, 0.78f)
+                            : WithAlpha(material_.accent, 0.42f));
+                        if (dash) {
+                            target_->DrawRoundedRectangle(D2D1::RoundedRect(zone, 14.0f, 14.0f), dash, 1.35f, dashStyle.Get());
+                        }
+                    }
+                }
+
+                const D2D1_RECT_F badge = D2D1::RectF(rect.left + 22.0f, cy - 22.0f, rect.left + 66.0f, cy + 22.0f);
+                target_->FillRoundedRectangle(D2D1::RoundedRect(badge, 13.0f, 13.0f), raisedStrongBrush_.Get());
+                DrawLocalSendLogo(badge, 1.0f);
+
+                DrawLocalSendIconButton(L(LocalSendLayout::DropCloseBtn(w)), hoverKind == LocalSendHitKind::Close, false);
+
+                const float tx = rect.left + 78.0f;
+                const float tw = w - 124.0f;
+                textBrush_->SetOpacity(0.97f);
+                drawBoldLeft(L"Send to LocalSend", tx, tw, rect.top + 30.0f, textBrush_.Get());
+                mutedBrush_->SetOpacity(0.80f);
+                DrawLine(L"Drop files, folders, or text here", smallTextFormat_.Get(), tx, tw, rect.top + 49.0f, mutedBrush_.Get());
+
+                const size_t count = ls.peers.size();
+                if (count == 0) {
+                    const float pulse = 0.45f + 0.55f * static_cast<float>(0.5 + 0.5 * std::sin(now * 4.2));
+                    if (ID2D1SolidColorBrush* dot = AcquireBrush(WithAlpha(material_.accent, pulse))) {
+                        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx + 3.5f, rect.top + 67.0f), 3.0f, 3.0f), dot);
+                    }
+                    mutedBrush_->SetOpacity(0.75f);
+                    DrawLine(L"Scanning network...", smallTextFormat_.Get(), tx + 11.0f, tw - 11.0f, rect.top + 67.0f, mutedBrush_.Get());
+                } else {
+                    const std::wstring status = (count == 1)
+                        ? std::wstring(L"1 device nearby")
+                        : (std::to_wstring(count) + L" devices nearby");
+                    accentBrush_->SetOpacity(0.92f);
+                    DrawLine(status, smallTextFormat_.Get(), tx, tw, rect.top + 67.0f, accentBrush_.Get());
+                    accentBrush_->SetOpacity(1.0f);
+                }
+                break;
+            }
+
+            case LocalSendPhase::DevicePicker: {
+                if (h < 100.0f || w < 220.0f) break;
+                DrawLocalSendLogo(D2D1::RectF(rect.left + 16.0f, rect.top + 15.0f, rect.left + 36.0f, rect.top + 35.0f), 1.0f);
+                textBrush_->SetOpacity(0.96f);
+                const std::wstring header = ls.payloadSummary.empty() ? std::wstring(L"Select a device") : ls.payloadSummary;
+                drawBoldLeft(header, rect.left + 44.0f, w - 122.0f, rect.top + 25.0f, textBrush_.Get());
+                DrawLocalSendIconButton(L(LocalSendLayout::PickerRefreshBtn(w)), hoverKind == LocalSendHitKind::Refresh, true);
+                DrawLocalSendIconButton(L(LocalSendLayout::PickerCloseBtn(w)), hoverKind == LocalSendHitKind::Close, false);
+
+                if (ls.peers.empty()) {
+                    if (boldTextFormat_) {
+                        textBrush_->SetOpacity(0.92f);
+                        const D2D1_RECT_F tBox = D2D1::RectF(rect.left + 20.0f, rect.top + 62.0f, rect.right - 20.0f, rect.top + 86.0f);
+                        const wchar_t* title = L"No devices found";
+                        target_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), boldTextFormat_.Get(), tBox,
+                                           textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    if (smallTextFormat_) {
+                        smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        mutedBrush_->SetOpacity(0.76f);
+                        const D2D1_RECT_F sBox = D2D1::RectF(rect.left + 24.0f, rect.top + 86.0f, rect.right - 24.0f, rect.top + 110.0f);
+                        const wchar_t* sub = L"Make sure LocalSend is open on the same network";
+                        target_->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), smallTextFormat_.Get(), sBox,
+                                           mutedBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    }
+                    DrawLocalSendButton(L(LocalSendLayout::PickerRetryBtn(w)), L"Retry", true, hoverKind == LocalSendHitKind::Retry);
+                } else {
+                    const int total = static_cast<int>(ls.peers.size());
+                    const int maxScroll = std::max(0, total - LocalSendLayout::kVisiblePeers);
+                    const int scroll = std::clamp(ls.peerScroll, 0, maxScroll);
+                    for (int r = 0; r < LocalSendLayout::kVisiblePeers; ++r) {
+                        const int idx = scroll + r;
+                        if (idx >= total) break;
+                        const LocalSendCore::PeerInfo& peer = ls.peers[static_cast<size_t>(idx)];
+                        const D2D1_RECT_F row = L(LocalSendLayout::PickerRowRect(w, r));
+                        const bool hovered = (hoverKind == LocalSendHitKind::PeerRow && hoverPeer == idx);
+                        DrawCard(row, 10.0f, hovered);
+
+                        const D2D1_RECT_F iconBadge = D2D1::RectF(row.left + 8.0f, row.top + 6.0f, row.left + 34.0f, row.bottom - 6.0f);
+                        if (raisedStrongBrush_) {
+                            target_->FillRoundedRectangle(D2D1::RoundedRect(iconBadge, 7.0f, 7.0f), raisedStrongBrush_.Get());
+                        }
+                        textBrush_->SetOpacity(0.92f);
+                        DrawLocalSendDeviceIcon(SharedJson::FromUtf8(peer.deviceType),
+                                                D2D1::RectF(iconBadge.left + 3.0f, iconBadge.top + 3.0f, iconBadge.right - 3.0f, iconBadge.bottom - 3.0f),
+                                                textBrush_.Get());
+
+                        const std::wstring alias = peer.alias.empty() ? SharedJson::FromUtf8(peer.ip) : SharedJson::FromUtf8(peer.alias);
+                        std::wstring meta = SharedJson::FromUtf8(peer.model.empty() ? peer.deviceType : peer.model);
+                        if (!peer.ip.empty()) {
+                            if (!meta.empty()) meta += L" \u00B7 ";
+                            meta += SharedJson::FromUtf8(peer.ip);
+                        }
+                        const float textLeft = row.left + 42.0f;
+                        const float textW = (row.right - 64.0f) - textLeft;
+                        const float rowCy = (row.top + row.bottom) * 0.5f;
+                        textBrush_->SetOpacity(0.96f);
+                        drawBoldLeft(alias, textLeft, textW, rowCy - 7.0f, textBrush_.Get());
+                        mutedBrush_->SetOpacity(0.76f);
+                        DrawLine(meta, smallTextFormat_.Get(), textLeft, textW, rowCy + 8.0f, mutedBrush_.Get());
+
+                        const D2D1_RECT_F protoChip = D2D1::RectF(row.right - 54.0f, rowCy - 9.0f, row.right - 10.0f, rowCy + 9.0f);
+                        const bool isHttps = (ToLowerCopy(SharedJson::FromUtf8(peer.protocol)) == L"https");
+                        ID2D1SolidColorBrush* chipBg = AcquireBrush(isHttps ? WithAlpha(material_.accent, 0.20f)
+                                                                            : WithAlpha(material_.textPrimary, 0.10f));
+                        if (chipBg) {
+                            target_->FillRoundedRectangle(D2D1::RoundedRect(protoChip, 6.0f, 6.0f), chipBg);
+                        }
+                        if (smallTextFormat_) {
+                            smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                            smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            ID2D1SolidColorBrush* chipInk = isHttps ? accentBrush_.Get() : mutedBrush_.Get();
+                            chipInk->SetOpacity(0.92f);
+                            const wchar_t* proto = isHttps ? L"HTTPS" : L"HTTP";
+                            target_->DrawTextW(proto, static_cast<UINT32>(wcslen(proto)), smallTextFormat_.Get(),
+                                               protoChip, chipInk, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                            accentBrush_->SetOpacity(1.0f);
+                            smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                            smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                        }
+                    }
+
+                    if (total > LocalSendLayout::kVisiblePeers) {
+                        const float trackTop = rect.top + LocalSendLayout::kRowTop + 2.0f;
+                        const float trackBot = rect.top + LocalSendLayout::kRowTop +
+                            float(LocalSendLayout::kVisiblePeers) * LocalSendLayout::kRowH +
+                            float(LocalSendLayout::kVisiblePeers - 1) * LocalSendLayout::kRowGap - 2.0f;
+                        const float trackH = trackBot - trackTop;
+                        const float thumbH = std::max(18.0f, trackH * float(LocalSendLayout::kVisiblePeers) / float(total));
+                        const float thumbT = maxScroll > 0 ? float(scroll) / float(maxScroll) : 0.0f;
+                        const float thumbTop = trackTop + (trackH - thumbH) * thumbT;
+                        if (raisedBrush_) {
+                            target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rect.right - 7.5f, trackTop, rect.right - 4.5f, trackBot), 1.5f, 1.5f), raisedBrush_.Get());
+                        }
+                        if (mutedBrush_) {
+                            mutedBrush_->SetOpacity(0.45f);
+                            target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rect.right - 7.5f, thumbTop, rect.right - 4.5f, thumbTop + thumbH), 1.5f, 1.5f), mutedBrush_.Get());
+                        }
+                    }
+                }
+                break;
+            }
+
+            case LocalSendPhase::PinPrompt: {
+                if (h < 70.0f || w < 200.0f) break;
+                DrawLocalSendLogo(D2D1::RectF(rect.left + 14.0f, rect.top + 15.0f, rect.left + 32.0f, rect.top + 33.0f), 1.0f);
+                std::wstring title = L"PIN required";
+                if (!ls.activePeerAlias.empty()) {
+                    title += L" \u00B7 " + ls.activePeerAlias;
+                }
+                textBrush_->SetOpacity(0.96f);
+                drawBoldLeft(title, rect.left + 38.0f, w - 84.0f, rect.top + 24.0f, textBrush_.Get());
+                DrawLocalSendIconButton(L(LocalSendLayout::PinCloseBtn(w)), hoverKind == LocalSendHitKind::Close, false);
+
+                const D2D1_RECT_F box = L(LocalSendLayout::PinBoxRect(w));
+                if (raisedStrongBrush_) {
+                    target_->FillRoundedRectangle(D2D1::RoundedRect(box, 10.0f, 10.0f), raisedStrongBrush_.Get());
+                }
+                if (g_localSendPinFocusOpen.load()) {
+                    if (ID2D1SolidColorBrush* ring = AcquireBrush(WithAlpha(material_.accent, 0.72f))) {
+                        target_->DrawRoundedRectangle(D2D1::RoundedRect(box, 10.0f, 10.0f), ring, 1.3f);
+                    }
+                }
+                const float boxCy = (box.top + box.bottom) * 0.5f;
+                const bool caretOn = g_localSendPinFocusOpen.load() && (std::fmod(now, 1.0) < 0.55);
+                if (ls.pinBuffer.empty()) {
+                    mutedBrush_->SetOpacity(0.60f);
+                    DrawLine(L"Enter PIN", textFormat_.Get(), box.left + 12.0f, (box.right - box.left) - 24.0f, boxCy, mutedBrush_.Get());
+                    if (caretOn && accentBrush_) {
+                        target_->FillRectangle(D2D1::RectF(box.left + 11.0f, boxCy - 8.0f, box.left + 12.6f, boxCy + 8.0f), accentBrush_.Get());
+                    }
+                } else {
+                    std::wstring masked(ls.pinBuffer.size(), L'\u2022');
+                    textBrush_->SetOpacity(0.96f);
+                    DWRITE_TEXT_METRICS tm = {};
+                    ComPtr<IDWriteTextLayout> layout = MakeLineLayout(masked, textFormat_.Get(), (box.right - box.left) - 24.0f, &tm, false);
+                    if (layout) {
+                        target_->DrawTextLayout(D2D1::Point2F(box.left + 12.0f, boxCy - tm.height * 0.5f), layout.Get(),
+                                                textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        if (caretOn && accentBrush_) {
+                            const float caretX = std::min(box.right - 10.0f, box.left + 12.0f + tm.widthIncludingTrailingWhitespace + 2.0f);
+                            target_->FillRectangle(D2D1::RectF(caretX, boxCy - 8.0f, caretX + 1.6f, boxCy + 8.0f), accentBrush_.Get());
+                        }
+                    }
+                }
+
+                DrawLocalSendButton(L(LocalSendLayout::PinSendBtn(w)), L"Send", true, hoverKind == LocalSendHitKind::PinSend);
+
+                if (!ls.pinError.empty()) {
+                    if (ID2D1SolidColorBrush* errBrush = AcquireBrush(D2D1::ColorF(1.0f, 0.27f, 0.23f, 0.95f))) {
+                        DrawLine(ls.pinError, smallTextFormat_.Get(), rect.left + 16.0f, w - 32.0f, rect.top + 88.0f, errBrush);
+                    }
+                } else {
+                    mutedBrush_->SetOpacity(0.68f);
+                    DrawLine(L"Press Enter to send", smallTextFormat_.Get(), rect.left + 16.0f, w - 32.0f, rect.top + 88.0f, mutedBrush_.Get());
+                }
+                break;
+            }
+
+            case LocalSendPhase::IncomingPrompt: {
+                if (h < 80.0f || w < 220.0f) break;
+                const D2D1_RECT_F badge = D2D1::RectF(rect.left + 16.0f, rect.top + 18.0f, rect.left + 58.0f, rect.top + 60.0f);
+                if (raisedStrongBrush_) {
+                    target_->FillRoundedRectangle(D2D1::RoundedRect(badge, 12.0f, 12.0f), raisedStrongBrush_.Get());
+                }
+                accentBrush_->SetOpacity(0.95f);
+                DrawLocalSendDeviceIcon(ls.activePeerType,
+                                        D2D1::RectF(badge.left + 7.0f, badge.top + 7.0f, badge.right - 7.0f, badge.bottom - 7.0f),
+                                        accentBrush_.Get());
+                accentBrush_->SetOpacity(1.0f);
+
+                const float tx = rect.left + 70.0f;
+                const float tw = w - 86.0f;
+                textBrush_->SetOpacity(0.97f);
+                drawBoldLeft(ls.activePeerAlias.empty() ? std::wstring(L"Incoming transfer") : ls.activePeerAlias,
+                             tx, tw, rect.top + 26.0f, textBrush_.Get());
+                mutedBrush_->SetOpacity(0.84f);
+                DrawLine(ls.payloadSummary.empty() ? std::wstring(L"Incoming LocalSend transfer") : ls.payloadSummary,
+                         smallTextFormat_.Get(), tx, tw, rect.top + 44.0f, mutedBrush_.Get());
+                if (!ls.textPreview.empty()) {
+                    mutedBrush_->SetOpacity(0.70f);
+                    DrawLine(ls.textPreview, smallTextFormat_.Get(), tx, tw, rect.top + 60.0f, mutedBrush_.Get());
+                }
+
+                DrawLocalSendButton(L(LocalSendLayout::IncomingDeclineBtn(w)), L"Decline", false, hoverKind == LocalSendHitKind::Decline);
+                DrawLocalSendButton(L(LocalSendLayout::IncomingAcceptBtn(w)), L"Accept", true, hoverKind == LocalSendHitKind::Accept);
+                break;
+            }
+
+            case LocalSendPhase::Preparing:
+            case LocalSendPhase::Uploading:
+            case LocalSendPhase::Receiving: {
+                if (h < 60.0f || w < 200.0f) break;
+                const D2D1_RECT_F badge = D2D1::RectF(rect.left + 14.0f, rect.top + 15.0f, rect.left + 50.0f, rect.top + 51.0f);
+                if (raisedStrongBrush_) {
+                    target_->FillRoundedRectangle(D2D1::RoundedRect(badge, 10.0f, 10.0f), raisedStrongBrush_.Get());
+                }
+                DrawLocalSendLogo(badge, 1.0f);
+
+                const float tx = rect.left + 60.0f;
+                const float tw = w - 144.0f;
+                std::wstring line1;
+                const std::wstring peer = ls.activePeerAlias.empty() ? std::wstring(L"device") : ls.activePeerAlias;
+                if (ls.phase == LocalSendPhase::Preparing) line1 = L"Connecting to " + peer;
+                else if (ls.phase == LocalSendPhase::Uploading) line1 = L"Sending to " + peer;
+                else line1 = L"Receiving from " + peer;
+
+                std::wstring line2;
+                if (ls.phase == LocalSendPhase::Preparing) {
+                    line2 = ls.payloadSummary.empty() ? std::wstring(L"Waiting for acceptance...") : ls.payloadSummary;
+                } else {
+                    if (ls.fileCount > 1) {
+                        line2 = std::to_wstring(std::max(1, ls.currentFileIndex)) + L"/" +
+                                std::to_wstring(ls.fileCount) + L" \u00B7 ";
+                    }
+                    line2 += ls.currentFileName.empty() ? ls.payloadSummary : ls.currentFileName;
+                }
+
+                textBrush_->SetOpacity(0.96f);
+                drawBoldLeft(line1, tx, tw, rect.top + 24.0f, textBrush_.Get());
+                mutedBrush_->SetOpacity(0.78f);
+                DrawLine(line2, smallTextFormat_.Get(), tx, tw, rect.top + 42.0f, mutedBrush_.Get());
+
+                DrawLocalSendButton(L(LocalSendLayout::ProgressCancelBtn(w)), L"Cancel", false, hoverKind == LocalSendHitKind::Cancel);
+
+                const D2D1_RECT_F track = D2D1::RectF(rect.left + 14.0f, rect.top + 61.0f, rect.right - 14.0f, rect.top + 66.0f);
+                if (ls.phase == LocalSendPhase::Preparing) {
+                    if (raisedStrongBrush_) {
+                        target_->FillRoundedRectangle(D2D1::RoundedRect(track, 2.5f, 2.5f), raisedStrongBrush_.Get());
+                    }
+                    const float span = (track.right - track.left) * 0.28f;
+                    const float phase = static_cast<float>(0.5 - 0.5 * std::cos(now * 2.8));
+                    const float segLeft = track.left + ((track.right - track.left) - span) * phase;
+                    if (accentBrush_) {
+                        accentBrush_->SetOpacity(0.92f);
+                        target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(segLeft, track.top, segLeft + span, track.bottom), 2.5f, 2.5f), accentBrush_.Get());
+                        accentBrush_->SetOpacity(1.0f);
+                    }
+                    mutedBrush_->SetOpacity(0.74f);
+                    DrawLine(L"Waiting for peer...", smallTextFormat_.Get(), rect.left + 14.0f, w - 28.0f, rect.top + 79.0f, mutedBrush_.Get());
+                } else {
+                    const float frac = ls.bytesTotal > 0 ? Clamp(static_cast<float>(double(ls.bytesTransferred) / double(ls.bytesTotal)), 0.0f, 1.0f) : 0.0f;
+                    const int pct = static_cast<int>(std::lround(frac * 100.0f));
+                    DrawAccentTrack(track, frac, 2.5f);
+                    std::wstring leftStat = LocalSendCore::FormatSpeed(ls.speedBps);
+                    if (ls.bytesTotal > 0) {
+                        leftStat += L" \u00B7 " + LocalSendCore::detail::FormatByteCount(ls.bytesTransferred) +
+                                    L" / " + LocalSendCore::detail::FormatByteCount(ls.bytesTotal);
+                    }
+                    mutedBrush_->SetOpacity(0.78f);
+                    DrawLine(leftStat, smallTextFormat_.Get(), rect.left + 14.0f, w - 84.0f, rect.top + 79.0f, mutedBrush_.Get());
+                    wchar_t pctBuf[16] = {};
+                    swprintf_s(pctBuf, L"%d%%", pct);
+                    if (smallTextFormat_) {
+                        smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                        smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        textBrush_->SetOpacity(0.92f);
+                        target_->DrawTextW(pctBuf, static_cast<UINT32>(wcslen(pctBuf)), smallTextFormat_.Get(),
+                                           D2D1::RectF(rect.right - 70.0f, rect.top + 70.0f, rect.right - 14.0f, rect.top + 88.0f),
+                                           textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    }
+                }
+                break;
+            }
+
+            case LocalSendPhase::Idle:
+            default:
+                break;
         }
         textBrush_->SetOpacity(0.96f);
         mutedBrush_->SetOpacity(0.75f);
@@ -40645,6 +42172,37 @@ Activity ActivityForKind(IslandKind kind, const Settings& settings, const Shared
             activity.width = LookupLayout::kWidth;
             activity.height = 42.0f;
             break;
+        case IslandKind::LocalSend:
+            switch (state.localSend.phase) {
+                case LocalSendPhase::DropZone:
+                    activity.width = LocalSendLayout::kDropZoneW;
+                    activity.height = LocalSendLayout::kDropZoneH;
+                    break;
+                case LocalSendPhase::DevicePicker:
+                    activity.width = LocalSendLayout::kPickerW;
+                    activity.height = LocalSendLayout::kPickerH;
+                    break;
+                case LocalSendPhase::PinPrompt:
+                    activity.width = LocalSendLayout::kPinW;
+                    activity.height = LocalSendLayout::kPinH;
+                    break;
+                case LocalSendPhase::IncomingPrompt:
+                    activity.width = LocalSendLayout::kIncomingW;
+                    activity.height = LocalSendLayout::kIncomingH;
+                    break;
+                case LocalSendPhase::Preparing:
+                case LocalSendPhase::Uploading:
+                case LocalSendPhase::Receiving:
+                    activity.width = LocalSendLayout::kProgressW;
+                    activity.height = LocalSendLayout::kProgressH;
+                    break;
+                case LocalSendPhase::Idle:
+                default:
+                    activity.width = LocalSendLayout::kDropZoneW;
+                    activity.height = LocalSendLayout::kDropZoneH;
+                    break;
+            }
+            break;
         case IslandKind::SongId:
             if (state.songId.status == SongIdStatus::Found) {
                 activity.width = 380.0f;
@@ -40684,7 +42242,10 @@ std::vector<IslandKind> ChooseActivities(const SharedState& state, const Setting
     if (settings.quickLookup && state.lookup.active && now < state.lookup.expiresAt) {
         activities.push_back(IslandKind::Lookup);
     }
-    if (state.drop.active && now < state.drop.expiresAt) {
+    if (LocalSendLayout::IsActive(state.localSend, settings, now)) {
+        activities.push_back(IslandKind::LocalSend);
+    }
+    if (state.drop.active && (state.drop.pinnedText || now < state.drop.expiresAt)) {
         activities.push_back(IslandKind::Drop);
     }
 
@@ -41523,8 +43084,8 @@ PixelsRef IconForPath(const std::wstring& path) {
 
 // Display the result of a local transfer or clipboard operation.
 void SetPill(DropMode mode, const std::wstring& title, const std::wstring& subtitle, double seconds,
-             const std::wstring& path = std::wstring(),
-             const std::wstring& link = std::wstring(), PixelsRef icon = PixelsRef()) {
+             const std::wstring& path,
+             const std::wstring& link, PixelsRef icon, bool notify) {
     {
         std::lock_guard lock(g_stateMutex);
         DropSnapshot& d = g_state.drop;
@@ -41538,9 +43099,13 @@ void SetPill(DropMode mode, const std::wstring& title, const std::wstring& subti
         d.expiresAt = NowSeconds() + seconds;
         d.risky = false;
         d.openArmed = false;
+        d.pinnedText = false;
+        d.copyText.clear();
     }
-    g_layoutDirty = true;
-    TriggerNudge();
+    if (notify) {
+        g_layoutDirty = true;
+        TriggerNudge();
+    }
 }
 }  // namespace LocalTransfer
 
@@ -42326,6 +43891,20 @@ class TrayDropTarget final : public IDropTarget {
 
     STDMETHODIMP DragEnter(IDataObject* data, DWORD, POINTL pt, DWORD* effect) override {
         accept_ = false;
+        localSendMode_ = false;
+        if (!g_trayInternalDrag.load() && data && LocalSendIsDropZoneActive()) {
+            accept_ = TrayDataAcceptable(data);
+            localSendMode_ = accept_;
+            if (accept_) {
+                g_localSendDragOver = true;
+                g_layoutDirty = true;
+                TriggerNudge();
+            }
+            if (effect) {
+                *effect = accept_ ? PickTrayDropEffect(*effect) : DROPEFFECT_NONE;
+            }
+            return S_OK;
+        }
         if (!g_trayInternalDrag.load() && TrayModuleEnabled() && data) {
             // Explorer files, links and text.
             accept_ = TrayDataAcceptable(data);
@@ -42348,6 +43927,12 @@ class TrayDropTarget final : public IDropTarget {
     }
 
     STDMETHODIMP DragOver(DWORD, POINTL pt, DWORD* effect) override {
+        if (localSendMode_) {
+            if (effect) {
+                *effect = (accept_ && LocalSendIsDropZoneActive()) ? PickTrayDropEffect(*effect) : DROPEFFECT_NONE;
+            }
+            return S_OK;
+        }
         if (accept_ && tab_ >= 0) {
             g_idleTab = tab_;  // stay on the tray while the island expands
         }
@@ -42360,6 +43945,13 @@ class TrayDropTarget final : public IDropTarget {
     }
 
     STDMETHODIMP DragLeave() override {
+        if (localSendMode_) {
+            localSendMode_ = false;
+            accept_ = false;
+            g_localSendDragOver = false;
+            g_layoutDirty = true;
+            return S_OK;
+        }
         accept_ = false;
         g_trayDragOver = false;
         g_layoutDirty = true;
@@ -42367,6 +43959,32 @@ class TrayDropTarget final : public IDropTarget {
     }
 
     STDMETHODIMP Drop(IDataObject* data, DWORD, POINTL pt, DWORD* effect) override {
+        if (localSendMode_) {
+            std::vector<std::wstring> paths;
+            std::wstring text;
+            bool gotFiles = false;
+            bool gotText = false;
+            if (accept_ && LocalSendIsDropZoneActive() && data && effect && PickTrayDropEffect(*effect)) {
+                gotFiles = ExtractDropPaths(data, &paths);
+                if (!gotFiles) {
+                    gotText = ExtractDropText(data, &text);
+                }
+            }
+            localSendMode_ = false;
+            accept_ = false;
+            g_localSendDragOver = false;
+            if (gotFiles) {
+                LocalSendOnDropPaths(paths);
+                if (effect) *effect = PickTrayDropEffect(*effect);
+            } else if (gotText) {
+                LocalSendOnDropText(text);
+                if (effect) *effect = PickTrayDropEffect(*effect);
+            } else if (effect) {
+                *effect = DROPEFFECT_NONE;
+            }
+            return S_OK;
+        }
+
         std::vector<std::wstring> paths;
         std::wstring text;
         bool gotFiles = false;
@@ -42405,6 +44023,7 @@ class TrayDropTarget final : public IDropTarget {
    private:
     std::atomic<LONG> refs_{1};
     bool accept_ = false;
+    bool localSendMode_ = false;
     int tab_ = -1;
 };
 
@@ -42568,6 +44187,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_DESTROY:
+            EndLocalSendPinSession(hwnd);
             if (g_localSendHotkeyRegistered) {
                 UnregisterHotKey(hwnd, ID_LOCALSEND_HOTKEY);
                 g_localSendHotkeyRegistered = false;
@@ -42710,16 +44330,21 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_KEYDOWN:
             if (HandleLookupKeyDown(hwnd, wParam)) return 0;
+            if (HandleLocalSendKeyDown(hwnd, wParam)) return 0;
             break;
 
         case WM_CHAR:
             if (HandleLookupChar(static_cast<wchar_t>(wParam))) return 0;
+            if (HandleLocalSendChar(static_cast<wchar_t>(wParam))) return 0;
             break;
 
         case WM_KILLFOCUS:
             // Clicked another window / Alt+Tab / Win key: the search is over.
             if (g_lookupUi.open) {
                 CloseLookupPanel(hwnd);
+            }
+            if (g_localSendPinFocusOpen.load()) {
+                EndLocalSendPinSession(hwnd);
             }
             return 0;
 
@@ -42748,14 +44373,34 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
                     }
-                    int dropButtons = 0;
                     {
-                        std::lock_guard lock(g_stateMutex);
-                        if (g_state.drop.active && NowSeconds() < g_state.drop.expiresAt) {
-                            dropButtons = DropButtonCount(g_state.drop);
+                        bool lsActive = false;
+                        {
+                            std::lock_guard lock(g_stateMutex);
+                            lsActive = LocalSendLayout::IsActive(g_state.localSend, settings, NowSeconds());
+                        }
+                        if (lsActive) {
+                            const LocalSendHitKind lsHit = LocalSendHitAt(dp.x, dp.y);
+                            if (lsHit == LocalSendHitKind::PinBox) {
+                                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                                return TRUE;
+                            }
+                            if (lsHit != LocalSendHitKind::None) {
+                                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                                return TRUE;
+                            }
                         }
                     }
-                    if (DropButtonAt(dp.x, dp.y, dropButtons) >= 0) {
+                    int dropButtons = 0;
+                    bool dropPinnedText = false;
+                    {
+                        std::lock_guard lock(g_stateMutex);
+                        if (g_state.drop.active && (g_state.drop.pinnedText || NowSeconds() < g_state.drop.expiresAt)) {
+                            dropButtons = DropButtonCount(g_state.drop);
+                            dropPinnedText = g_state.drop.pinnedText;
+                        }
+                    }
+                    if (DropButtonAt(dp.x, dp.y, dropButtons, dropPinnedText) >= 0) {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
                     }
@@ -42818,6 +44463,19 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (g_lookupUi.open) {
                     s_trayPressActive = false;
                     return 0;  // handled on button-up by HandleLookupClick
+                }
+                {
+                    bool lsPrimary = false;
+                    {
+                        std::lock_guard lock(g_stateMutex);
+                        const auto k = ChooseActivities(g_state, settings, NowSeconds());
+                        lsPrimary = !k.empty() && k[0] == IslandKind::LocalSend;
+                    }
+                    if (lsPrimary) {
+                        s_touchStartTime = 0;
+                        s_trayPressActive = false;
+                        return 0;
+                    }
                 }
 
                 // Claim the press before media, swipe or click-to-expand handling.
@@ -42902,6 +44560,25 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_lookupUi.open) {
                 HandleLookupMouseMove(xPos, yPos);
                 return 0;
+            }
+            {
+                bool lsActive = false;
+                {
+                    std::lock_guard lock(g_stateMutex);
+                    lsActive = LocalSendLayout::IsActive(g_state.localSend, settings, NowSeconds());
+                }
+                if (lsActive) {
+                    int lsPeer = -1;
+                    const int lsKind = static_cast<int>(LocalSendHitAt(xPos, yPos, &lsPeer));
+                    const bool changed = (g_localSendHoverKind.exchange(lsKind) != lsKind) |
+                                         (g_localSendHoverPeer.exchange(lsPeer) != lsPeer);
+                    if (changed) {
+                        g_layoutDirty = true;
+                    }
+                } else if (g_localSendHoverKind.exchange(static_cast<int>(LocalSendHitKind::None)) != static_cast<int>(LocalSendHitKind::None) ||
+                           g_localSendHoverPeer.exchange(-1) != -1) {
+                    g_layoutDirty = true;
+                }
             }
 
             if (g_scrubbing.load()) {
@@ -43061,6 +44738,10 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_clipHoverRow.exchange(-1) != -1 || g_clipHoverAction.exchange(-1) != -1) {
                 g_layoutDirty = true;
             }
+            if (g_localSendHoverKind.exchange(static_cast<int>(LocalSendHitKind::None)) != static_cast<int>(LocalSendHitKind::None) ||
+                g_localSendHoverPeer.exchange(-1) != -1) {
+                g_layoutDirty = true;
+            }
             return 0;
 
         case WM_CANCELMODE:
@@ -43164,6 +44845,11 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     return 0;
                 }
 
+                if (!kinds.empty() && kinds[0] == IslandKind::LocalSend) {
+                    HandleLocalSendClick(hwnd, xPos, yPos);
+                    return 0;
+                }
+
                 if (!kinds.empty() && kinds[0] == IslandKind::Drop &&
                     !(kinds.size() > 1 && g_pillClientRect.valid &&
                       xPos > (g_pillClientRect.left + (g_pillClientRect.right - g_pillClientRect.left) * 0.5f))) {
@@ -43173,7 +44859,37 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         drop = g_state.drop;
                     }
                     const int count = DropButtonCount(drop);
-                    const int button = DropButtonAt(xPos, yPos, count);
+                    const int button = DropButtonAt(xPos, yPos, count, drop.pinnedText);
+                    if (drop.pinnedText) {
+                        if (button == 0) {
+                            if (!drop.copyText.empty()) {
+                                const DWORD seqBefore = GetClipboardSequenceNumber();
+                                CopyTextToClipboard(hwnd, drop.copyText);
+                                const DWORD seqAfter = GetClipboardSequenceNumber();
+                                if (seqAfter != seqBefore) {
+                                    g_ownClipboardSeq.store(seqAfter);
+                                    LocalTransfer::SetPill(DropMode::Info, L"Copied", L"Copied text to clipboard", 2.0);
+                                } else {
+                                    // Clipboard stayed unchanged (likely busy); keep the banner pinned.
+                                    std::lock_guard lock(g_stateMutex);
+                                    g_state.drop.subtitle = L"Clipboard busy \u00B7 click Copy to retry";
+                                    g_layoutDirty = true;
+                                }
+                            }
+                            return 0;
+                        }
+                        if (button == 1) {
+                            std::lock_guard lock(g_stateMutex);
+                            g_state.drop.active = false;
+                            g_state.drop.pinnedText = false;
+                            g_state.drop.copyText.clear();
+                            g_clickExpanded = false;
+                            g_layoutDirty = true;
+                            return 0;
+                        }
+                        // Clicking outside [Copy] / [×] keeps the received text pinned.
+                        return 0;
+                    }
                     if (count == 3 && button == 0) {
                         CopyFileToClipboard(hwnd, drop.path, false);  // a "Copied" pill replaces this one when done
                         return 0;
@@ -43475,6 +45191,14 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             const ULONGLONG wheelNow = GetTickCount64();
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             if (delta == 0) return 0;
+
+            {
+                POINT lsPt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ScreenToClient(hwnd, &lsPt);
+                if (HandleLocalSendWheel(delta, lsPt.x, lsPt.y)) {
+                    return 0;
+                }
+            }
 
             // File Tray: with the cursor over the list, the wheel scrolls it row by row.
             // At the top / bottom edge the list swallows leftover inertia of the same
@@ -44006,7 +45730,26 @@ DWORD WINAPI RenderThreadProc(void*) {
                 g_state.device.active = false;
                 snapshot.device.active = false;
             }
+            if (g_state.localSend.phase != LocalSendPhase::Idle &&
+                g_state.localSend.phase != LocalSendPhase::Preparing &&
+                g_state.localSend.phase != LocalSendPhase::Uploading &&
+                g_state.localSend.phase != LocalSendPhase::Receiving &&
+                g_state.localSend.expiresAt > 0.0 &&
+                now >= g_state.localSend.expiresAt) {
+                g_localSend.activeIncomingSessionId.clear();
+                g_localSend.stagedFiles.clear();
+                g_localSend.activeTarget = LocalSendCore::PeerInfo{};
+                g_localSend.pendingPinFocus = false;
+                g_localSend.userCancelledReceive = false;
+                g_state.localSend = LocalSendSnapshot{};
+                snapshot.localSend = LocalSendSnapshot{};
+                g_localSendDragOver = false;
+            }
+            if (g_state.localSend.phase != LocalSendPhase::DropZone) {
+                g_localSendDragOver = false;
+            }
         }
+        LocalSendRefreshPeersIfNeeded(now);
             if (timerJustCompleted) {
                 TriggerNudge();
         }
@@ -44121,6 +45864,7 @@ DWORD WINAPI RenderThreadProc(void*) {
                                  primary.kind == IslandKind::DoNotDisturb ||
                                  primary.kind == IslandKind::MicMute ||
                                  primary.kind == IslandKind::Lookup ||
+                                 primary.kind == IslandKind::LocalSend ||
                                  primary.kind == IslandKind::SongId ||
                                  primary.kind == IslandKind::Drop ||
                                  (recentTrackChange && !g_isFullscreen.load()));
@@ -44283,6 +46027,16 @@ DWORD WINAPI RenderThreadProc(void*) {
             secondary.reset();  // no split layout next to the recognition card
         }
 
+        if (primary.kind == IslandKind::LocalSend) {
+            secondary.reset();  // LocalSend stands alone
+            if ((snapshot.localSend.phase == LocalSendPhase::Uploading ||
+                 snapshot.localSend.phase == LocalSendPhase::Receiving) &&
+                snapshot.localSend.collapsed && !hover) {
+                primary.width = LocalSendLayout::kCollapsedW * frameSettings->sizeScale;
+                primary.height = LocalSendLayout::kCollapsedH * frameSettings->sizeScale;
+            }
+        }
+
         if (primary.kind == IslandKind::Lookup) {
             secondary.reset();  // the panel stands alone (see HandleLookupClick)
             if (primary.width > 1.0f) {
@@ -44309,6 +46063,28 @@ DWORD WINAPI RenderThreadProc(void*) {
             primary.width = 0.0f;
             primary.height = 0.0f;
             secondary.reset();
+        }
+
+        {
+            bool wantsPinFocus = false;
+            if (primary.kind == IslandKind::LocalSend &&
+                snapshot.localSend.phase == LocalSendPhase::PinPrompt &&
+                !fullscreenSuppressed && !g_manuallyHidden.load()) {
+                std::lock_guard lock(g_stateMutex);
+                if (g_localSend.pendingPinFocus) {
+                    g_localSend.pendingPinFocus = false;
+                    wantsPinFocus = true;
+                }
+            }
+            if (wantsPinFocus) {
+                BeginLocalSendPinSession(hwnd);
+            } else if (g_localSendPinFocusOpen.load() &&
+                       (!frameSettings->localSendModule ||
+                        primary.kind != IslandKind::LocalSend ||
+                        snapshot.localSend.phase != LocalSendPhase::PinPrompt ||
+                        fullscreenSuppressed || g_manuallyHidden.load())) {
+                EndLocalSendPinSession(hwnd);
+            }
         }
 
         const bool mediaWaveformVisible =
@@ -44409,13 +46185,19 @@ DWORD WINAPI RenderThreadProc(void*) {
             pickingTab = (frameSettings->fileTrayModule && tab == FileTrayTabIndex(*frameSettings)) ||
                          (frameSettings->clipboardTab && tab == ClipboardTabIndex(*frameSettings));
         }
-        const bool ctrlHoverCT = hover && ctrlHeld && !pickingTab && !g_lookupUi.open;
+        const bool ctrlHoverCT = hover && ctrlHeld && !pickingTab && !g_lookupUi.open && !g_localSendPinFocusOpen.load();
 
         SetClickThrough(hwnd, (primary.kind == IslandKind::Idle && !draggingOrHover && !pinned) ||
                                   stripActive || ctrlHoverCT);
-        RouteDashboardWheel(hover && !stripActive && !ctrlHoverCT && !fullscreenSuppressed &&
-                            !g_lookupUi.open && (isHoverExpanded || pinned || g_clickExpanded.load()) &&
-                            (primary.kind == IslandKind::Media || primary.kind == IslandKind::Idle));
+        const bool localSendWheel =
+            primary.kind == IslandKind::LocalSend &&
+            snapshot.localSend.phase == LocalSendPhase::DevicePicker &&
+            hover && !ctrlHoverCT && !fullscreenSuppressed;
+        RouteDashboardWheel(localSendWheel ||
+                            (hover && !stripActive && !ctrlHoverCT && !fullscreenSuppressed &&
+                             !g_lookupUi.open && !g_localSendPinFocusOpen.load() &&
+                             (isHoverExpanded || pinned || g_clickExpanded.load()) &&
+                             (primary.kind == IslandKind::Media || primary.kind == IslandKind::Idle)));
 
         // Check if animating structurally
         if (std::abs(widthSpring.velocity) > 0.01f || std::abs(widthSpring.target - widthSpring.value) > 0.01f ||
@@ -44535,8 +46317,15 @@ DWORD WINAPI RenderThreadProc(void*) {
         const bool countdownBarsOn = frameSettings->statusCountdownProgress;
 
         const bool songIdAnimating = primary.kind == IslandKind::SongId;
+        const bool localSendAnimating =
+            primary.kind == IslandKind::LocalSend &&
+            (snapshot.localSend.phase == LocalSendPhase::Preparing ||
+             snapshot.localSend.phase == LocalSendPhase::Uploading ||
+             snapshot.localSend.phase == LocalSendPhase::Receiving ||
+             snapshot.localSend.phase == LocalSendPhase::PinPrompt ||
+             (snapshot.localSend.phase == LocalSendPhase::DropZone && snapshot.localSend.peers.empty()));
         const bool continuousAnimation =
-            mediaAnimating || songIdAnimating || isTransientPill(primary.kind) ||
+            mediaAnimating || songIdAnimating || localSendAnimating || isTransientPill(primary.kind) ||
             (secondary && isTransientPill(secondary->kind)) ||
             (countdownBarsOn && (hasCountdownBar(primary.kind) ||
                                  (secondary && hasCountdownBar(secondary->kind))));

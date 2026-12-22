@@ -130,6 +130,7 @@ Select **Sky** on the weather card for daylight hours and the moon phase.
 - **Online game covers** are optional. Steam receives game titles inferred from transfers, including torrents, via store.steampowered.com. Artwork comes from shared.akamai.steamstatic.com. Leave online cover searches off to avoid these requests.
 - **Lyrics** sends track title, artist, album and duration to lrclib.net when displaying lyrics. Disable lyrics views to stop lookups.
 - **Quick Lookup** sends submitted text to en.wiktionary.org, en.wikipedia.org or api.dictionaryapi.dev. Leave Quick Lookup off to disable it.
+- **LocalSend** is off by default. When enabled, it communicates exclusively on your local network (no external internet servers) using UDP multicast (`224.0.0.167:53317`) for nearby device discovery and TCP HTTP/HTTPS (default port `53317`, fallback `53318–53327`) for transfers. Enabling receiving listens for incoming LAN connections and may trigger a standard Windows Defender Firewall inbound prompt; turn off LocalSend receive to run in send-only mode, or disable LocalSend to stop all LocalSend network activity.
 
 ## Local data and compatibility
 
