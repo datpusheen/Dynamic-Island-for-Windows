@@ -15431,27 +15431,30 @@ struct LocalSendSnapshot {
 
 namespace LocalSendLayout {
     constexpr float kDropZoneW = 360.0f;
-    constexpr float kDropZoneH = 96.0f;
+    constexpr float kDropZoneH = 92.0f;
     constexpr float kPickerW = 380.0f;
-    constexpr float kPickerH = 184.0f;
-    constexpr float kPinW = 340.0f;
-    constexpr float kPinH = 104.0f;
+    constexpr float kPickerH = 192.0f;
+    constexpr float kPinW = 360.0f;
+    constexpr float kPinH = 112.0f;
     constexpr float kIncomingW = 380.0f;
-    constexpr float kIncomingH = 118.0f;
+    constexpr float kIncomingH = 126.0f;
     constexpr float kProgressW = 360.0f;
-    constexpr float kProgressH = 92.0f;
-    constexpr float kCollapsedW = 96.0f;
+    constexpr float kProgressH = 96.0f;
+    constexpr float kCollapsedW = 104.0f;
     constexpr float kCollapsedH = 36.0f;
     constexpr int kVisiblePeers = 3;
-    constexpr float kRowTop = 46.0f;
+    constexpr float kRowTop = 52.0f;
     constexpr float kRowH = 38.0f;
     constexpr float kRowGap = 6.0f;
-    constexpr float kRowPadX = 14.0f;
+    constexpr float kRowPadX = 18.0f;
 
-    constexpr D2D1_RECT_F DropCloseBtn(float w) { return {w - 40.0f, 18.0f, w - 16.0f, 42.0f}; }
-    constexpr D2D1_RECT_F PickerRefreshBtn(float w) { return {w - 72.0f, 13.0f, w - 46.0f, 37.0f}; }
-    constexpr D2D1_RECT_F PickerCloseBtn(float w) { return {w - 40.0f, 13.0f, w - 14.0f, 37.0f}; }
-    constexpr D2D1_RECT_F PickerRetryBtn(float w) { return {w * 0.5f - 42.0f, 122.0f, w * 0.5f + 42.0f, 150.0f}; }
+    constexpr D2D1_RECT_F DropCloseBtn(float w, float h = kDropZoneH) {
+        const float cy = h * 0.5f;
+        return {w - 48.0f, cy - 14.0f, w - 20.0f, cy + 14.0f};
+    }
+    constexpr D2D1_RECT_F PickerRefreshBtn(float w) { return {w - 78.0f, 18.0f, w - 52.0f, 44.0f}; }
+    constexpr D2D1_RECT_F PickerCloseBtn(float w) { return {w - 46.0f, 18.0f, w - 20.0f, 44.0f}; }
+    constexpr D2D1_RECT_F PickerRetryBtn(float w) { return {w * 0.5f - 44.0f, 128.0f, w * 0.5f + 44.0f, 158.0f}; }
     constexpr D2D1_RECT_F PickerRowRect(float w, int row) {
         const float top = kRowTop + float(row) * (kRowH + kRowGap);
         return {kRowPadX, top, w - kRowPadX, top + kRowH};
@@ -15459,12 +15462,12 @@ namespace LocalSendLayout {
     constexpr D2D1_RECT_F PickerListArea(float w) {
         return {kRowPadX, kRowTop, w - kRowPadX, kRowTop + float(kVisiblePeers) * kRowH + float(kVisiblePeers - 1) * kRowGap};
     }
-    constexpr D2D1_RECT_F PinCloseBtn(float w) { return {w - 40.0f, 12.0f, w - 14.0f, 36.0f}; }
-    constexpr D2D1_RECT_F PinBoxRect(float w) { return {14.0f, 44.0f, w - 84.0f, 74.0f}; }
-    constexpr D2D1_RECT_F PinSendBtn(float w) { return {w - 76.0f, 44.0f, w - 14.0f, 74.0f}; }
-    constexpr D2D1_RECT_F IncomingDeclineBtn(float w) { return {w - 190.0f, 74.0f, w - 104.0f, 104.0f}; }
-    constexpr D2D1_RECT_F IncomingAcceptBtn(float w) { return {w - 96.0f, 74.0f, w - 16.0f, 104.0f}; }
-    constexpr D2D1_RECT_F ProgressCancelBtn(float w) { return {w - 76.0f, 19.0f, w - 14.0f, 47.0f}; }
+    constexpr D2D1_RECT_F PinCloseBtn(float w) { return {w - 46.0f, 16.0f, w - 20.0f, 42.0f}; }
+    constexpr D2D1_RECT_F PinBoxRect(float w) { return {20.0f, 48.0f, w - 92.0f, 78.0f}; }
+    constexpr D2D1_RECT_F PinSendBtn(float w) { return {w - 84.0f, 48.0f, w - 20.0f, 78.0f}; }
+    constexpr D2D1_RECT_F IncomingDeclineBtn(float w) { return {w - 198.0f, 78.0f, w - 112.0f, 108.0f}; }
+    constexpr D2D1_RECT_F IncomingAcceptBtn(float w) { return {w - 104.0f, 78.0f, w - 22.0f, 108.0f}; }
+    constexpr D2D1_RECT_F ProgressCancelBtn(float w) { return {w - 84.0f, 18.0f, w - 20.0f, 46.0f}; }
 
     inline bool Contains(D2D1_RECT_F r, float x, float y, float pad = 0.0f) {
         return x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad;
@@ -15542,7 +15545,7 @@ inline LocalSendHitKind LocalSendHitAt(int clientX, int clientY, int* peerIndexO
     const LocalSendHitGeometry& g = g_localSendHit;
     switch (g.phase) {
         case LocalSendPhase::DropZone:
-            if (LocalSendLayout::Contains(LocalSendLayout::DropCloseBtn(w), x, y, 3.0f)) {
+            if (LocalSendLayout::Contains(LocalSendLayout::DropCloseBtn(w, h), x, y, 3.0f)) {
                 return LocalSendHitKind::Close;
             }
             return LocalSendHitKind::None;
@@ -15594,7 +15597,7 @@ inline LocalSendHitKind LocalSendHitAt(int clientX, int clientY, int* peerIndexO
         case LocalSendPhase::Preparing:
         case LocalSendPhase::Uploading:
         case LocalSendPhase::Receiving:
-            if (h >= 52.0f && LocalSendLayout::Contains(LocalSendLayout::ProgressCancelBtn(w), x, y, 2.0f)) {
+            if (h >= 54.0f && LocalSendLayout::Contains(LocalSendLayout::ProgressCancelBtn(w), x, y, 2.0f)) {
                 return LocalSendHitKind::Cancel;
             }
             if (g.phase == LocalSendPhase::Uploading || g.phase == LocalSendPhase::Receiving) {
@@ -32295,6 +32298,8 @@ class Renderer {
         return metrics;
     }
 
+    bool IsLocalSendTransitioning() const { return localSendTransitioning_; }
+
    private:
     // Keyed on the string alone. EnsureTextFormats invalidates both caches
     // whenever it rebuilds the formats, so a cached width can never outlive the
@@ -32918,6 +32923,18 @@ class Renderer {
         clockFur_ = {};
         for (auto& path : clockPaths_) path.Reset();
         swapGroupLayer_.Reset();
+        localSendDashStroke_.Reset();
+        localSendAnimPhase_ = LocalSendPhase::Idle;
+        localSendPhaseMix_ = 1.0f;
+        localSendDragMix_ = 0.0f;
+        localSendHoverMix_ = 0.0f;
+        localSendProgressVis_ = 0.0f;
+        localSendAnimLastT_ = -1.0;
+        localSendTransitioning_ = false;
+        localSendLastHoverKind_ = LocalSendHitKind::None;
+        localSendLastHoverPeer_ = -1;
+        localSendPrevBytesTotal_ = 0;
+        localSendPrevBytesTransferred_ = 0;
         for (ShapeEntry& e : shapeCache_) e = ShapeEntry{};
     }
 
@@ -34809,54 +34826,80 @@ class Renderer {
     }
 
     // ── LocalSend procedural artwork and panel ───────────────────────────────
-    void DrawLocalSendLogo(D2D1_RECT_F box, float alpha = 1.0f) {
+    D2D1_COLOR_F LocalSendBrandColor(float alpha = 1.0f) const {
+        return material_.onDark
+            ? D2D1::ColorF(0.078f, 0.722f, 0.651f, alpha)
+            : D2D1::ColorF(0.0f, 0.502f, 0.502f, alpha);
+    }
+
+    ID2D1StrokeStyle* LocalSendDashStroke() {
+        if (!localSendDashStroke_ && d2dFactory_) {
+            const float dashes[2] = {5.0f, 4.0f};
+            const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+                D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f);
+            d2dFactory_->CreateStrokeStyle(props, dashes, 2, &localSendDashStroke_);
+        }
+        return localSendDashStroke_.Get();
+    }
+
+    void DrawLocalSendLogo(D2D1_RECT_F box, float alpha = 1.0f, float ringAngleRad = 0.0f) {
         const float cx = (box.left + box.right) * 0.5f;
         const float cy = (box.top + box.bottom) * 0.5f;
         const float s = std::min(box.right - box.left, box.bottom - box.top);
-        if (s < 6.0f) return;
+        if (s < 6.0f || alpha <= 0.005f) return;
 
-        D2D1_MATRIX_3X2_F oldXform;
-        target_->GetTransform(&oldXform);
-        target_->SetTransform(D2D1::Matrix3x2F::Rotation(45.0f, D2D1::Point2F(cx, cy)) * oldXform);
+        ID2D1SolidColorBrush* brand = AcquireBrush(LocalSendBrandColor(alpha));
+        if (!brand) return;
 
-        ID2D1SolidColorBrush* accent = AcquireBrush(WithAlpha(material_.accent, 0.92f * alpha));
-        ID2D1SolidColorBrush* accentSoft = AcquireBrush(WithAlpha(material_.accent, 0.26f * alpha));
-        ID2D1SolidColorBrush* core = AcquireBrush(WithAlpha(
-            material_.onDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f)
-                             : material_.textPrimary, 0.90f * alpha));
+        const float R = s * 0.48f;
+        const float coreR = 0.538f * R;
+        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), coreR, coreR), brand);
 
-        const float outerHalf = s * 0.34f;
-        const float midHalf = s * 0.22f;
-        const float innerHalf = s * 0.095f;
-        const float stroke = std::max(1.2f, s * 0.075f);
-        const D2D1_RECT_F outerR = D2D1::RectF(cx - outerHalf, cy - outerHalf, cx + outerHalf, cy + outerHalf);
-        const D2D1_RECT_F midR = D2D1::RectF(cx - midHalf, cy - midHalf, cx + midHalf, cy + midHalf);
-        const D2D1_RECT_F innerR = D2D1::RectF(cx - innerHalf, cy - innerHalf, cx + innerHalf, cy + innerHalf);
+        if (!d2dFactory_) return;
+        const float rOut = 1.0f * R;
+        const float rIn = 0.835f * R;
+        const float capR = (rOut - rIn) * 0.5f;
+        const float rMid = (rOut + rIn) * 0.5f;
+        constexpr float kPi = 3.14159265358979323846f;
+        // Total visual half-span ~15.5 deg (including semicircular end-caps).
+        const float totalHalf = 15.5f * (kPi / 180.0f);
+        const float capAngle = std::asin(Clamp(capR / rMid, 0.0f, 0.9f));
+        const float bodyHalf = std::max(0.02f, totalHalf - capAngle);
 
-        if (accentSoft) {
-            target_->FillRoundedRectangle(D2D1::RoundedRect(outerR, s * 0.09f, s * 0.09f), accentSoft);
-        }
-        if (accent) {
-            target_->DrawRoundedRectangle(D2D1::RoundedRect(outerR, s * 0.09f, s * 0.09f), accent, stroke);
-            // Offset concentric diamond petals matching LocalSend's swirl mark.
-            const float petal = s * 0.068f;
-            const float dist = s * 0.24f;
-            const D2D1_POINT_2F pts[4] = {
-                D2D1::Point2F(cx, cy - dist),
-                D2D1::Point2F(cx + dist, cy),
-                D2D1::Point2F(cx, cy + dist),
-                D2D1::Point2F(cx - dist, cy),
-            };
-            for (const auto& pt : pts) {
-                target_->FillEllipse(D2D1::Ellipse(pt, petal, petal), accent);
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            for (int k = 0; k < 8; ++k) {
+                const float mid = ringAngleRad + static_cast<float>(k) * (kPi * 0.25f);
+                const float a0 = mid - bodyHalf;
+                const float a1 = mid + bodyHalf;
+                const float cos0 = std::cos(a0), sin0 = std::sin(a0);
+                const float cos1 = std::cos(a1), sin1 = std::sin(a1);
+
+                sink->BeginFigure(D2D1::Point2F(cx + rOut * cos0, cy + rOut * sin0), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(cx + rOut * cos1, cy + rOut * sin1),
+                    D2D1::SizeF(rOut, rOut), 0.0f,
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(cx + rIn * cos1, cy + rIn * sin1),
+                    D2D1::SizeF(capR, capR), 0.0f,
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(cx + rIn * cos0, cy + rIn * sin0),
+                    D2D1::SizeF(rIn, rIn), 0.0f,
+                    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(cx + rOut * cos0, cy + rOut * sin0),
+                    D2D1::SizeF(capR, capR), 0.0f,
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
             }
-            target_->DrawRoundedRectangle(D2D1::RoundedRect(midR, s * 0.06f, s * 0.06f), accent, stroke * 0.85f);
+            if (SUCCEEDED(sink->Close())) {
+                target_->FillGeometry(geo.Get(), brand);
+            }
         }
-        if (core) {
-            target_->FillRoundedRectangle(D2D1::RoundedRect(innerR, s * 0.025f, s * 0.025f), core);
-        }
-
-        target_->SetTransform(oldXform);
     }
 
     void DrawLocalSendDeviceIcon(const std::wstring& deviceType, D2D1_RECT_F box, ID2D1Brush* brush) {
@@ -34948,34 +34991,53 @@ class Renderer {
         }
     }
 
-    void DrawLocalSendButton(D2D1_RECT_F b, const wchar_t* label, bool accent, bool hovered, float radius = 10.0f) {
-        ID2D1SolidColorBrush* fill = accent
-            ? AcquireBrush(WithAlpha(material_.accent, hovered ? 0.34f : 0.24f))
-            : (hovered ? AcquireBrush(WithAlpha(material_.textPrimary, material_.onDark ? 0.18f : 0.14f))
-                       : raisedStrongBrush_.Get());
-        if (fill) {
-            target_->FillRoundedRectangle(D2D1::RoundedRect(b, radius, radius), fill);
+    void DrawLocalSendButton(D2D1_RECT_F b, const wchar_t* label, bool accent, float hoverMix) {
+        const float radius = (b.bottom - b.top) * 0.5f;
+        const float hm = Clamp(hoverMix, 0.0f, 1.0f);
+        if (accent) {
+            if (ID2D1SolidColorBrush* fill = AcquireBrush(WithAlpha(material_.accent, 0.24f + 0.14f * hm))) {
+                target_->FillRoundedRectangle(D2D1::RoundedRect(b, radius, radius), fill);
+            }
+        } else {
+            if (raisedStrongBrush_) {
+                target_->FillRoundedRectangle(D2D1::RoundedRect(b, radius, radius), raisedStrongBrush_.Get());
+            }
+            if (hm > 0.01f) {
+                if (ID2D1SolidColorBrush* over = AcquireBrush(WithAlpha(
+                        material_.textPrimary, (material_.onDark ? 0.10f : 0.08f) * hm))) {
+                    target_->FillRoundedRectangle(D2D1::RoundedRect(b, radius, radius), over);
+                }
+            }
         }
-        if (boldTextFormat_ && label) {
+        if (boldTextFormat_ && label && textBrush_) {
             textBrush_->SetOpacity(0.96f);
             target_->DrawTextW(label, static_cast<UINT32>(wcslen(label)), boldTextFormat_.Get(), b,
                                textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     }
 
-    void DrawLocalSendIconButton(D2D1_RECT_F b, bool hovered, bool isRefresh) {
-        if (hovered && raisedStrongBrush_) {
-            target_->FillRoundedRectangle(D2D1::RoundedRect(b, 8.0f, 8.0f), raisedStrongBrush_.Get());
-        } else if (raisedBrush_) {
-            target_->FillRoundedRectangle(D2D1::RoundedRect(b, 8.0f, 8.0f), raisedBrush_.Get());
+    void DrawLocalSendIconButton(D2D1_RECT_F b, float hoverMix, bool isRefresh) {
+        const float radius = std::min(b.right - b.left, b.bottom - b.top) * 0.5f;
+        const float hm = Clamp(hoverMix, 0.0f, 1.0f);
+        if (raisedBrush_) {
+            target_->FillRoundedRectangle(D2D1::RoundedRect(b, radius, radius), raisedBrush_.Get());
         }
-        mutedBrush_->SetOpacity(hovered ? 0.96f : 0.78f);
-        if (isRefresh) {
-            DrawLocalSendRefreshGlyph(b, mutedBrush_.Get());
-        } else {
-            DrawLocalSendCloseGlyph(b, mutedBrush_.Get());
+        if (hm > 0.01f) {
+            const D2D1_COLOR_F lift = material_.onDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                                                       : D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f);
+            if (ID2D1SolidColorBrush* over = AcquireBrush(WithAlpha(lift, (material_.onDark ? 0.12f : 0.09f) * hm))) {
+                target_->FillRoundedRectangle(D2D1::RoundedRect(b, radius, radius), over);
+            }
         }
-        mutedBrush_->SetOpacity(0.75f);
+        if (mutedBrush_) {
+            mutedBrush_->SetOpacity(0.76f + 0.22f * hm);
+            if (isRefresh) {
+                DrawLocalSendRefreshGlyph(b, mutedBrush_.Get());
+            } else {
+                DrawLocalSendCloseGlyph(b, mutedBrush_.Get());
+            }
+            mutedBrush_->SetOpacity(0.75f);
+        }
     }
 
     void DrawLocalSendProgressRing(D2D1_POINT_2F c, float r, float frac, float stroke) {
@@ -35011,138 +35073,259 @@ class Renderer {
     }
 
     void DrawLocalSend(const SharedState& state, D2D1_RECT_F rect, const Settings& settings, double now) {
-        (void)settings;
         const LocalSendSnapshot& ls = state.localSend;
         const float w = rect.right - rect.left;
         const float h = rect.bottom - rect.top;
         if (w < 60.0f || h < 24.0f) return;
 
         g_localSendHit.rect = rect;
-        g_localSendHit.scale = CurrentSettings()->sizeScale;
+        g_localSendHit.scale = settings.sizeScale;
         g_localSendHit.stamp = GetTickCount64();
         g_localSendHit.phase = ls.phase;
         g_localSendHit.collapsed = ls.collapsed;
         g_localSendHit.peerCount = static_cast<int>(ls.peers.size());
         g_localSendHit.peerScroll = ls.peerScroll;
 
+        const bool fresh = (localSendAnimLastT_ >= 0.0 && (now - localSendAnimLastT_) < 0.25);
+        const float dt = fresh ? Clamp(static_cast<float>(now - localSendAnimLastT_), 0.001f, 0.05f) : 0.016f;
+        localSendAnimLastT_ = now;
+
+        auto easeTo = [&](float& value, float target, float tau) {
+            const float alpha = 1.0f - std::exp(-dt / tau);
+            value += (target - value) * alpha;
+            if (std::fabs(value - target) <= 0.005f) {
+                value = target;
+                return false;
+            }
+            return true;
+        };
+
+        const bool dragging = g_localSendDragOver.load(std::memory_order_relaxed);
+        const auto hoverKind = static_cast<LocalSendHitKind>(g_localSendHoverKind.load(std::memory_order_relaxed));
+        const int hoverPeer = g_localSendHoverPeer.load(std::memory_order_relaxed);
+        if (hoverKind != LocalSendHitKind::None) {
+            localSendLastHoverKind_ = hoverKind;
+            localSendLastHoverPeer_ = hoverPeer;
+        }
+
+        const bool phaseChanged = (ls.phase != localSendAnimPhase_);
+        if (phaseChanged) {
+            const bool wasTransfer =
+                (localSendAnimPhase_ == LocalSendPhase::Preparing ||
+                 localSendAnimPhase_ == LocalSendPhase::Uploading ||
+                 localSendAnimPhase_ == LocalSendPhase::Receiving);
+            localSendAnimPhase_ = ls.phase;
+            localSendPhaseMix_ = fresh ? 0.0f : 1.0f;
+            if (ls.phase == LocalSendPhase::Preparing ||
+                ((ls.phase == LocalSendPhase::Uploading || ls.phase == LocalSendPhase::Receiving) && !wasTransfer)) {
+                localSendProgressVis_ = 0.0f;
+            }
+        }
+
+        const bool isTransfer = (ls.phase == LocalSendPhase::Uploading || ls.phase == LocalSendPhase::Receiving);
+        const float rawFrac = ls.bytesTotal > 0
+            ? Clamp(static_cast<float>(double(ls.bytesTransferred) / double(ls.bytesTotal)), 0.0f, 1.0f)
+            : 0.0f;
+        if (ls.phase == LocalSendPhase::Preparing) {
+            localSendProgressVis_ = 0.0f;
+        } else if (isTransfer && !fresh) {
+            localSendProgressVis_ = rawFrac;
+        } else if (isTransfer && ls.bytesTotal != localSendPrevBytesTotal_ &&
+                   ls.bytesTransferred < localSendPrevBytesTransferred_) {
+            localSendProgressVis_ = 0.0f;
+        }
+        localSendPrevBytesTotal_ = ls.bytesTotal;
+        localSendPrevBytesTransferred_ = ls.bytesTransferred;
+
+        bool transitioning = false;
+        if (easeTo(localSendPhaseMix_, 1.0f, 0.085f)) transitioning = true;
+        if (easeTo(localSendDragMix_, dragging ? 1.0f : 0.0f, 0.08f)) transitioning = true;
+        if (easeTo(localSendHoverMix_, (hoverKind != LocalSendHitKind::None) ? 1.0f : 0.0f, 0.07f)) transitioning = true;
+        if (isTransfer && fresh) {
+            if (easeTo(localSendProgressVis_, rawFrac, 0.09f)) transitioning = true;
+        }
+        localSendTransitioning_ = transitioning;
+
+        float targetH = LocalSendLayout::kDropZoneH;
+        switch (ls.phase) {
+            case LocalSendPhase::DropZone:       targetH = LocalSendLayout::kDropZoneH; break;
+            case LocalSendPhase::DevicePicker:   targetH = LocalSendLayout::kPickerH; break;
+            case LocalSendPhase::PinPrompt:      targetH = LocalSendLayout::kPinH; break;
+            case LocalSendPhase::IncomingPrompt: targetH = LocalSendLayout::kIncomingH; break;
+            case LocalSendPhase::Preparing:      targetH = LocalSendLayout::kProgressH; break;
+            case LocalSendPhase::Uploading:
+            case LocalSendPhase::Receiving:
+                targetH = (ls.collapsed && h < 54.0f) ? LocalSendLayout::kCollapsedH : LocalSendLayout::kProgressH;
+                break;
+            case LocalSendPhase::Idle:
+            default:
+                break;
+        }
+
+        const float openBaseH = isTransfer ? LocalSendLayout::kCollapsedH : targetH;
+        const float openAlpha = SmoothStep01((h - openBaseH * 0.52f) / std::max(1.0f, openBaseH * 0.48f));
+        const float phaseAlpha = SmoothStep01(localSendPhaseMix_);
+        const float layerAlpha = openAlpha * phaseAlpha;
+        if (layerAlpha <= 0.01f) return;
+
+        const float outerR = ContentIslandRadius(h);
+        ComPtr<ID2D1Geometry> mask = CreateIslandMaskGeometry(rect, outerR, settings.notchStyle);
+        ID2D1Layer* layer = AcquireLayer();
+        const bool masked = mask && layer;
+        if (masked) {
+            target_->PushLayer(D2D1::LayerParameters(rect, mask.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                      D2D1::IdentityMatrix(), layerAlpha, nullptr,
+                                                      D2D1_LAYER_OPTIONS_NONE),
+                               layer);
+        } else {
+            target_->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        D2D1_MATRIX_3X2_F savedXform;
+        target_->GetTransform(&savedXform);
+        const float settleY = 5.0f * (1.0f - phaseAlpha);
+        if (settleY > 0.01f) {
+            target_->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, settleY) * savedXform);
+        }
+
         const auto L = [&](D2D1_RECT_F r) {
             return D2D1::RectF(rect.left + r.left, rect.top + r.top, rect.left + r.right, rect.top + r.bottom);
         };
-        const auto hoverKind = static_cast<LocalSendHitKind>(g_localSendHoverKind.load(std::memory_order_relaxed));
-        const int hoverPeer = g_localSendHoverPeer.load(std::memory_order_relaxed);
+        const auto hoverAmount = [&](LocalSendHitKind k, int peerIdx = -1) -> float {
+            const LocalSendHitKind activeKind = (hoverKind != LocalSendHitKind::None) ? hoverKind : localSendLastHoverKind_;
+            const int activePeer = (hoverKind != LocalSendHitKind::None) ? hoverPeer : localSendLastHoverPeer_;
+            if (activeKind != k) return 0.0f;
+            if (peerIdx >= 0 && activePeer != peerIdx) return 0.0f;
+            return Clamp(localSendHoverMix_, 0.0f, 1.0f);
+        };
         const float cy = (rect.top + rect.bottom) * 0.5f;
 
         auto drawBoldLeft = [&](const std::wstring& s, float x, float width, float centerY, ID2D1SolidColorBrush* br) {
-            if (!boldTextFormat_) return;
+            if (!boldTextFormat_ || !br) return;
             boldTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             DrawLine(s, boldTextFormat_.Get(), x, width, centerY, br);
             boldTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         };
 
-        // Compact progress ring pill when collapsed during Uploading / Receiving.
-        if ((ls.phase == LocalSendPhase::Uploading || ls.phase == LocalSendPhase::Receiving) && h < 52.0f) {
-            const float frac = ls.bytesTotal > 0 ? Clamp(static_cast<float>(double(ls.bytesTransferred) / double(ls.bytesTotal)), 0.0f, 1.0f) : 0.0f;
-            const int pct = static_cast<int>(std::lround(frac * 100.0f));
-            DrawLocalSendProgressRing(D2D1::Point2F(rect.left + 21.0f, cy), 9.5f, frac, 2.6f);
-            wchar_t pctBuf[16] = {};
-            swprintf_s(pctBuf, L"%d%%", pct);
-            if (boldTextFormat_) {
-                textBrush_->SetOpacity(0.96f);
-                const D2D1_RECT_F pctBox = D2D1::RectF(rect.left + 35.0f, rect.top, rect.right - 10.0f, rect.bottom);
-                target_->DrawTextW(pctBuf, static_cast<UINT32>(wcslen(pctBuf)), boldTextFormat_.Get(), pctBox,
-                                   textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            }
-            textBrush_->SetOpacity(0.96f);
-            mutedBrush_->SetOpacity(0.75f);
-            return;
-        }
-
         switch (ls.phase) {
             case LocalSendPhase::DropZone: {
-                if (h < 60.0f || w < 180.0f) break;
-                const bool dragging = g_localSendDragOver.load(std::memory_order_relaxed);
-                const D2D1_RECT_F zone = D2D1::RectF(rect.left + 10.0f, rect.top + 10.0f, rect.right - 10.0f, rect.bottom - 10.0f);
-                if (dragging) {
-                    if (ID2D1SolidColorBrush* glow = AcquireBrush(WithAlpha(material_.accent, 0.12f))) {
-                        target_->FillRoundedRectangle(D2D1::RoundedRect(zone, 14.0f, 14.0f), glow);
+                const float pad = 8.0f;
+                const float innerR = std::max(6.0f, outerR - pad);
+                const D2D1_RECT_F zone = D2D1::RectF(rect.left + pad, rect.top + pad, rect.right - pad, rect.bottom - pad);
+                const D2D1_ROUNDED_RECT zoneRR = D2D1::RoundedRect(zone, innerR, innerR);
+                const float badgeScale = 1.0f + 0.08f * localSendDragMix_;
+                const D2D1_POINT_2F badgeCenter = D2D1::Point2F(rect.left + 44.0f, cy);
+
+                // Soft teal ambient + drag-over radial bloom anchored at the logo.
+                const D2D1_COLOR_F brandBase = LocalSendBrandColor(1.0f);
+                const D2D1_GRADIENT_STOP stops[2] = {
+                    {0.0f, D2D1::ColorF(brandBase.r, brandBase.g, brandBase.b, 1.0f)},
+                    {1.0f, D2D1::ColorF(brandBase.r, brandBase.g, brandBase.b, 0.0f)},
+                };
+                if (ID2D1RadialGradientBrush* bloom = UseRadialGradient(
+                        bloomGrad_, stops, 2, badgeCenter,
+                        std::max(1.0f, (zone.right - zone.left) * 0.56f),
+                        std::max(1.0f, (zone.bottom - zone.top) * 1.15f))) {
+                    bloom->SetOpacity(Clamp((0.06f + 0.22f * localSendDragMix_) * settingsOpacity_, 0.0f, 1.0f));
+                    target_->FillRoundedRectangle(zoneRR, bloom);
+                }
+
+                // Concentric dashed border using the cached stroke style.
+                if (ID2D1StrokeStyle* dashStyle = LocalSendDashStroke()) {
+                    if (ID2D1SolidColorBrush* dash = AcquireBrush(
+                            LocalSendBrandColor(0.36f + 0.46f * localSendDragMix_))) {
+                        target_->DrawRoundedRectangle(zoneRR, dash, 1.35f + 0.30f * localSendDragMix_, dashStyle);
                     }
                 }
-                if (d2dFactory_) {
-                    ComPtr<ID2D1StrokeStyle> dashStyle;
-                    D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties();
-                    props.dashStyle = D2D1_DASH_STYLE_DASH;
-                    props.dashCap = D2D1_CAP_STYLE_ROUND;
-                    if (SUCCEEDED(d2dFactory_->CreateStrokeStyle(props, nullptr, 0, &dashStyle))) {
-                        ID2D1SolidColorBrush* dash = AcquireBrush(dragging
-                            ? WithAlpha(material_.accent, 0.78f)
-                            : WithAlpha(material_.accent, 0.42f));
-                        if (dash) {
-                            target_->DrawRoundedRectangle(D2D1::RoundedRect(zone, 14.0f, 14.0f), dash, 1.35f, dashStyle.Get());
+
+                // Circular 44x44 logo badge with subtle sonar ripples while scanning.
+                const float badgeR = 22.0f * badgeScale;
+                if (raisedStrongBrush_) {
+                    target_->FillEllipse(D2D1::Ellipse(badgeCenter, badgeR, badgeR), raisedStrongBrush_.Get());
+                }
+                const bool scanning = ls.peers.empty();
+                if (scanning) {
+                    for (int i = 0; i < 3; ++i) {
+                        const float rp = static_cast<float>(std::fmod(now * 0.75 + i / 3.0, 1.0));
+                        const float rr = badgeR * (0.34f + 0.62f * rp);
+                        if (ID2D1SolidColorBrush* ripple = AcquireBrush(LocalSendBrandColor((1.0f - rp) * 0.44f))) {
+                            target_->DrawEllipse(D2D1::Ellipse(badgeCenter, rr, rr), ripple, 1.35f);
                         }
                     }
                 }
+                const float logoHalf = 16.0f * badgeScale;
+                const float ringAngle = (scanning || localSendDragMix_ > 0.01f) ? static_cast<float>(now * 0.22) : 0.0f;
+                DrawLocalSendLogo(D2D1::RectF(badgeCenter.x - logoHalf, badgeCenter.y - logoHalf,
+                                              badgeCenter.x + logoHalf, badgeCenter.y + logoHalf),
+                                  1.0f, ringAngle);
 
-                const D2D1_RECT_F badge = D2D1::RectF(rect.left + 22.0f, cy - 22.0f, rect.left + 66.0f, cy + 22.0f);
-                target_->FillRoundedRectangle(D2D1::RoundedRect(badge, 13.0f, 13.0f), raisedStrongBrush_.Get());
-                DrawLocalSendLogo(badge, 1.0f);
-
-                DrawLocalSendIconButton(L(LocalSendLayout::DropCloseBtn(w)), hoverKind == LocalSendHitKind::Close, false);
+                DrawLocalSendIconButton(L(LocalSendLayout::DropCloseBtn(w, h)), hoverAmount(LocalSendHitKind::Close), false);
 
                 const float tx = rect.left + 78.0f;
-                const float tw = w - 124.0f;
-                textBrush_->SetOpacity(0.97f);
-                drawBoldLeft(L"Send to LocalSend", tx, tw, rect.top + 30.0f, textBrush_.Get());
-                mutedBrush_->SetOpacity(0.80f);
-                DrawLine(L"Drop files, folders, or text here", smallTextFormat_.Get(), tx, tw, rect.top + 49.0f, mutedBrush_.Get());
+                const float tw = w - 138.0f;
+                if (textBrush_) {
+                    textBrush_->SetOpacity(0.97f);
+                    drawBoldLeft(L"Send to LocalSend", tx, tw, cy - 17.0f, textBrush_.Get());
+                }
+                if (mutedBrush_) {
+                    mutedBrush_->SetOpacity(0.80f);
+                    DrawLine(L"Drop files, folders, or text", smallTextFormat_.Get(), tx, tw, cy + 1.0f, mutedBrush_.Get());
+                }
 
                 const size_t count = ls.peers.size();
                 if (count == 0) {
                     const float pulse = 0.45f + 0.55f * static_cast<float>(0.5 + 0.5 * std::sin(now * 4.2));
-                    if (ID2D1SolidColorBrush* dot = AcquireBrush(WithAlpha(material_.accent, pulse))) {
-                        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx + 3.5f, rect.top + 67.0f), 3.0f, 3.0f), dot);
+                    if (ID2D1SolidColorBrush* dot = AcquireBrush(LocalSendBrandColor(pulse))) {
+                        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx + 3.5f, cy + 18.0f), 3.0f, 3.0f), dot);
                     }
-                    mutedBrush_->SetOpacity(0.75f);
-                    DrawLine(L"Scanning network...", smallTextFormat_.Get(), tx + 11.0f, tw - 11.0f, rect.top + 67.0f, mutedBrush_.Get());
+                    if (mutedBrush_) {
+                        mutedBrush_->SetOpacity(0.75f);
+                        DrawLine(L"Scanning network...", smallTextFormat_.Get(), tx + 11.0f, tw - 11.0f, cy + 18.0f, mutedBrush_.Get());
+                    }
                 } else {
+                    if (ID2D1SolidColorBrush* dot = AcquireBrush(LocalSendBrandColor(0.95f))) {
+                        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx + 3.5f, cy + 18.0f), 3.0f, 3.0f), dot);
+                    }
                     const std::wstring status = (count == 1)
                         ? std::wstring(L"1 device nearby")
                         : (std::to_wstring(count) + L" devices nearby");
-                    accentBrush_->SetOpacity(0.92f);
-                    DrawLine(status, smallTextFormat_.Get(), tx, tw, rect.top + 67.0f, accentBrush_.Get());
-                    accentBrush_->SetOpacity(1.0f);
+                    if (ID2D1SolidColorBrush* statusBrush = AcquireBrush(LocalSendBrandColor(0.94f))) {
+                        DrawLine(status, smallTextFormat_.Get(), tx + 11.0f, tw - 11.0f, cy + 18.0f, statusBrush);
+                    }
                 }
                 break;
             }
 
             case LocalSendPhase::DevicePicker: {
-                if (h < 100.0f || w < 220.0f) break;
-                DrawLocalSendLogo(D2D1::RectF(rect.left + 16.0f, rect.top + 15.0f, rect.left + 36.0f, rect.top + 35.0f), 1.0f);
-                textBrush_->SetOpacity(0.96f);
-                const std::wstring header = ls.payloadSummary.empty() ? std::wstring(L"Select a device") : ls.payloadSummary;
-                drawBoldLeft(header, rect.left + 44.0f, w - 122.0f, rect.top + 25.0f, textBrush_.Get());
-                DrawLocalSendIconButton(L(LocalSendLayout::PickerRefreshBtn(w)), hoverKind == LocalSendHitKind::Refresh, true);
-                DrawLocalSendIconButton(L(LocalSendLayout::PickerCloseBtn(w)), hoverKind == LocalSendHitKind::Close, false);
+                DrawLocalSendLogo(D2D1::RectF(rect.left + 22.0f, rect.top + 21.0f, rect.left + 42.0f, rect.top + 41.0f), 1.0f);
+                if (textBrush_) {
+                    textBrush_->SetOpacity(0.96f);
+                    const std::wstring header = ls.payloadSummary.empty() ? std::wstring(L"Select a device") : ls.payloadSummary;
+                    drawBoldLeft(header, rect.left + 50.0f, w - 138.0f, rect.top + 31.0f, textBrush_.Get());
+                }
+                DrawLocalSendIconButton(L(LocalSendLayout::PickerRefreshBtn(w)), hoverAmount(LocalSendHitKind::Refresh), true);
+                DrawLocalSendIconButton(L(LocalSendLayout::PickerCloseBtn(w)), hoverAmount(LocalSendHitKind::Close), false);
 
                 if (ls.peers.empty()) {
-                    if (boldTextFormat_) {
+                    if (boldTextFormat_ && textBrush_) {
                         textBrush_->SetOpacity(0.92f);
-                        const D2D1_RECT_F tBox = D2D1::RectF(rect.left + 20.0f, rect.top + 62.0f, rect.right - 20.0f, rect.top + 86.0f);
+                        const D2D1_RECT_F tBox = D2D1::RectF(rect.left + 24.0f, rect.top + 66.0f, rect.right - 24.0f, rect.top + 90.0f);
                         const wchar_t* title = L"No devices found";
                         target_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), boldTextFormat_.Get(), tBox,
                                            textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                     }
-                    if (smallTextFormat_) {
+                    if (smallTextFormat_ && mutedBrush_) {
                         smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                         smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                         mutedBrush_->SetOpacity(0.76f);
-                        const D2D1_RECT_F sBox = D2D1::RectF(rect.left + 24.0f, rect.top + 86.0f, rect.right - 24.0f, rect.top + 110.0f);
+                        const D2D1_RECT_F sBox = D2D1::RectF(rect.left + 28.0f, rect.top + 90.0f, rect.right - 28.0f, rect.top + 114.0f);
                         const wchar_t* sub = L"Make sure LocalSend is open on the same network";
                         target_->DrawTextW(sub, static_cast<UINT32>(wcslen(sub)), smallTextFormat_.Get(), sBox,
                                            mutedBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
                         smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                         smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                     }
-                    DrawLocalSendButton(L(LocalSendLayout::PickerRetryBtn(w)), L"Retry", true, hoverKind == LocalSendHitKind::Retry);
+                    DrawLocalSendButton(L(LocalSendLayout::PickerRetryBtn(w)), L"Retry", true, hoverAmount(LocalSendHitKind::Retry));
                 } else {
                     const int total = static_cast<int>(ls.peers.size());
                     const int maxScroll = std::max(0, total - LocalSendLayout::kVisiblePeers);
@@ -35152,17 +35335,26 @@ class Renderer {
                         if (idx >= total) break;
                         const LocalSendCore::PeerInfo& peer = ls.peers[static_cast<size_t>(idx)];
                         const D2D1_RECT_F row = L(LocalSendLayout::PickerRowRect(w, r));
-                        const bool hovered = (hoverKind == LocalSendHitKind::PeerRow && hoverPeer == idx);
-                        DrawCard(row, 10.0f, hovered);
+                        const float rowHover = hoverAmount(LocalSendHitKind::PeerRow, idx);
+                        DrawCard(row, 10.0f, false);
+                        if (rowHover > 0.01f) {
+                            const D2D1_COLOR_F lift = material_.onDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                                                                       : D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f);
+                            if (ID2D1SolidColorBrush* over = AcquireBrush(WithAlpha(lift, (material_.onDark ? 0.085f : 0.055f) * rowHover))) {
+                                target_->FillRoundedRectangle(D2D1::RoundedRect(row, 10.0f, 10.0f), over);
+                            }
+                        }
 
                         const D2D1_RECT_F iconBadge = D2D1::RectF(row.left + 8.0f, row.top + 6.0f, row.left + 34.0f, row.bottom - 6.0f);
                         if (raisedStrongBrush_) {
                             target_->FillRoundedRectangle(D2D1::RoundedRect(iconBadge, 7.0f, 7.0f), raisedStrongBrush_.Get());
                         }
-                        textBrush_->SetOpacity(0.92f);
-                        DrawLocalSendDeviceIcon(SharedJson::FromUtf8(peer.deviceType),
-                                                D2D1::RectF(iconBadge.left + 3.0f, iconBadge.top + 3.0f, iconBadge.right - 3.0f, iconBadge.bottom - 3.0f),
-                                                textBrush_.Get());
+                        if (textBrush_) {
+                            textBrush_->SetOpacity(0.92f);
+                            DrawLocalSendDeviceIcon(SharedJson::FromUtf8(peer.deviceType),
+                                                    D2D1::RectF(iconBadge.left + 3.0f, iconBadge.top + 3.0f, iconBadge.right - 3.0f, iconBadge.bottom - 3.0f),
+                                                    textBrush_.Get());
+                        }
 
                         const std::wstring alias = peer.alias.empty() ? SharedJson::FromUtf8(peer.ip) : SharedJson::FromUtf8(peer.alias);
                         std::wstring meta = SharedJson::FromUtf8(peer.model.empty() ? peer.deviceType : peer.model);
@@ -35173,47 +35365,52 @@ class Renderer {
                         const float textLeft = row.left + 42.0f;
                         const float textW = (row.right - 64.0f) - textLeft;
                         const float rowCy = (row.top + row.bottom) * 0.5f;
-                        textBrush_->SetOpacity(0.96f);
-                        drawBoldLeft(alias, textLeft, textW, rowCy - 7.0f, textBrush_.Get());
-                        mutedBrush_->SetOpacity(0.76f);
-                        DrawLine(meta, smallTextFormat_.Get(), textLeft, textW, rowCy + 8.0f, mutedBrush_.Get());
+                        if (textBrush_) {
+                            textBrush_->SetOpacity(0.96f);
+                            drawBoldLeft(alias, textLeft, textW, rowCy - 7.0f, textBrush_.Get());
+                        }
+                        if (mutedBrush_) {
+                            mutedBrush_->SetOpacity(0.76f);
+                            DrawLine(meta, smallTextFormat_.Get(), textLeft, textW, rowCy + 8.0f, mutedBrush_.Get());
+                        }
 
                         const D2D1_RECT_F protoChip = D2D1::RectF(row.right - 54.0f, rowCy - 9.0f, row.right - 10.0f, rowCy + 9.0f);
                         const bool isHttps = (ToLowerCopy(SharedJson::FromUtf8(peer.protocol)) == L"https");
-                        ID2D1SolidColorBrush* chipBg = AcquireBrush(isHttps ? WithAlpha(material_.accent, 0.20f)
-                                                                            : WithAlpha(material_.textPrimary, 0.10f));
-                        if (chipBg) {
-                            target_->FillRoundedRectangle(D2D1::RoundedRect(protoChip, 6.0f, 6.0f), chipBg);
+                        if (ID2D1SolidColorBrush* chipBg = AcquireBrush(isHttps ? WithAlpha(material_.accent, 0.20f)
+                                                                                 : WithAlpha(material_.textPrimary, 0.10f))) {
+                            target_->FillRoundedRectangle(D2D1::RoundedRect(protoChip, 9.0f, 9.0f), chipBg);
                         }
                         if (smallTextFormat_) {
-                            smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                            smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                             ID2D1SolidColorBrush* chipInk = isHttps ? accentBrush_.Get() : mutedBrush_.Get();
-                            chipInk->SetOpacity(0.92f);
-                            const wchar_t* proto = isHttps ? L"HTTPS" : L"HTTP";
-                            target_->DrawTextW(proto, static_cast<UINT32>(wcslen(proto)), smallTextFormat_.Get(),
-                                               protoChip, chipInk, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                            accentBrush_->SetOpacity(1.0f);
-                            smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                            smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                            if (chipInk) {
+                                smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                                smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                                chipInk->SetOpacity(0.92f);
+                                const wchar_t* proto = isHttps ? L"HTTPS" : L"HTTP";
+                                target_->DrawTextW(proto, static_cast<UINT32>(wcslen(proto)), smallTextFormat_.Get(),
+                                                   protoChip, chipInk, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                if (accentBrush_) accentBrush_->SetOpacity(1.0f);
+                                smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                                smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                            }
                         }
                     }
 
                     if (total > LocalSendLayout::kVisiblePeers) {
-                        const float trackTop = rect.top + LocalSendLayout::kRowTop + 2.0f;
+                        const float trackTop = rect.top + LocalSendLayout::kRowTop + 8.0f;
                         const float trackBot = rect.top + LocalSendLayout::kRowTop +
                             float(LocalSendLayout::kVisiblePeers) * LocalSendLayout::kRowH +
-                            float(LocalSendLayout::kVisiblePeers - 1) * LocalSendLayout::kRowGap - 2.0f;
-                        const float trackH = trackBot - trackTop;
+                            float(LocalSendLayout::kVisiblePeers - 1) * LocalSendLayout::kRowGap - 8.0f;
+                        const float trackH = std::max(1.0f, trackBot - trackTop);
                         const float thumbH = std::max(18.0f, trackH * float(LocalSendLayout::kVisiblePeers) / float(total));
                         const float thumbT = maxScroll > 0 ? float(scroll) / float(maxScroll) : 0.0f;
                         const float thumbTop = trackTop + (trackH - thumbH) * thumbT;
                         if (raisedBrush_) {
-                            target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rect.right - 7.5f, trackTop, rect.right - 4.5f, trackBot), 1.5f, 1.5f), raisedBrush_.Get());
+                            target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rect.right - 13.0f, trackTop, rect.right - 10.0f, trackBot), 1.5f, 1.5f), raisedBrush_.Get());
                         }
                         if (mutedBrush_) {
                             mutedBrush_->SetOpacity(0.45f);
-                            target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rect.right - 7.5f, thumbTop, rect.right - 4.5f, thumbTop + thumbH), 1.5f, 1.5f), mutedBrush_.Get());
+                            target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rect.right - 13.0f, thumbTop, rect.right - 10.0f, thumbTop + thumbH), 1.5f, 1.5f), mutedBrush_.Get());
                         }
                     }
                 }
@@ -35221,165 +35418,218 @@ class Renderer {
             }
 
             case LocalSendPhase::PinPrompt: {
-                if (h < 70.0f || w < 200.0f) break;
-                DrawLocalSendLogo(D2D1::RectF(rect.left + 14.0f, rect.top + 15.0f, rect.left + 32.0f, rect.top + 33.0f), 1.0f);
+                DrawLocalSendLogo(D2D1::RectF(rect.left + 20.0f, rect.top + 19.0f, rect.left + 40.0f, rect.top + 39.0f), 1.0f);
                 std::wstring title = L"PIN required";
                 if (!ls.activePeerAlias.empty()) {
                     title += L" \u00B7 " + ls.activePeerAlias;
                 }
-                textBrush_->SetOpacity(0.96f);
-                drawBoldLeft(title, rect.left + 38.0f, w - 84.0f, rect.top + 24.0f, textBrush_.Get());
-                DrawLocalSendIconButton(L(LocalSendLayout::PinCloseBtn(w)), hoverKind == LocalSendHitKind::Close, false);
+                if (textBrush_) {
+                    textBrush_->SetOpacity(0.96f);
+                    drawBoldLeft(title, rect.left + 48.0f, w - 102.0f, rect.top + 29.0f, textBrush_.Get());
+                }
+                DrawLocalSendIconButton(L(LocalSendLayout::PinCloseBtn(w)), hoverAmount(LocalSendHitKind::Close), false);
 
                 const D2D1_RECT_F box = L(LocalSendLayout::PinBoxRect(w));
+                const float boxR = (box.bottom - box.top) * 0.5f;
                 if (raisedStrongBrush_) {
-                    target_->FillRoundedRectangle(D2D1::RoundedRect(box, 10.0f, 10.0f), raisedStrongBrush_.Get());
+                    target_->FillRoundedRectangle(D2D1::RoundedRect(box, boxR, boxR), raisedStrongBrush_.Get());
                 }
                 if (g_localSendPinFocusOpen.load()) {
                     if (ID2D1SolidColorBrush* ring = AcquireBrush(WithAlpha(material_.accent, 0.72f))) {
-                        target_->DrawRoundedRectangle(D2D1::RoundedRect(box, 10.0f, 10.0f), ring, 1.3f);
+                        target_->DrawRoundedRectangle(D2D1::RoundedRect(box, boxR, boxR), ring, 1.3f);
                     }
                 }
                 const float boxCy = (box.top + box.bottom) * 0.5f;
                 const bool caretOn = g_localSendPinFocusOpen.load() && (std::fmod(now, 1.0) < 0.55);
                 if (ls.pinBuffer.empty()) {
-                    mutedBrush_->SetOpacity(0.60f);
-                    DrawLine(L"Enter PIN", textFormat_.Get(), box.left + 12.0f, (box.right - box.left) - 24.0f, boxCy, mutedBrush_.Get());
+                    if (mutedBrush_) {
+                        mutedBrush_->SetOpacity(0.60f);
+                        DrawLine(L"Enter PIN", textFormat_.Get(), box.left + 14.0f, (box.right - box.left) - 28.0f, boxCy, mutedBrush_.Get());
+                    }
                     if (caretOn && accentBrush_) {
-                        target_->FillRectangle(D2D1::RectF(box.left + 11.0f, boxCy - 8.0f, box.left + 12.6f, boxCy + 8.0f), accentBrush_.Get());
+                        target_->FillRectangle(D2D1::RectF(box.left + 13.0f, boxCy - 8.0f, box.left + 14.6f, boxCy + 8.0f), accentBrush_.Get());
                     }
                 } else {
                     std::wstring masked(ls.pinBuffer.size(), L'\u2022');
-                    textBrush_->SetOpacity(0.96f);
-                    DWRITE_TEXT_METRICS tm = {};
-                    ComPtr<IDWriteTextLayout> layout = MakeLineLayout(masked, textFormat_.Get(), (box.right - box.left) - 24.0f, &tm, false);
-                    if (layout) {
-                        target_->DrawTextLayout(D2D1::Point2F(box.left + 12.0f, boxCy - tm.height * 0.5f), layout.Get(),
-                                                textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                        if (caretOn && accentBrush_) {
-                            const float caretX = std::min(box.right - 10.0f, box.left + 12.0f + tm.widthIncludingTrailingWhitespace + 2.0f);
-                            target_->FillRectangle(D2D1::RectF(caretX, boxCy - 8.0f, caretX + 1.6f, boxCy + 8.0f), accentBrush_.Get());
+                    if (textBrush_) {
+                        textBrush_->SetOpacity(0.96f);
+                        DWRITE_TEXT_METRICS tm = {};
+                        ComPtr<IDWriteTextLayout> layout = MakeLineLayout(masked, textFormat_.Get(), (box.right - box.left) - 28.0f, &tm, false);
+                        if (layout) {
+                            target_->DrawTextLayout(D2D1::Point2F(box.left + 14.0f, boxCy - tm.height * 0.5f), layout.Get(),
+                                                    textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                            if (caretOn && accentBrush_) {
+                                const float caretX = std::min(box.right - 12.0f, box.left + 14.0f + tm.widthIncludingTrailingWhitespace + 2.0f);
+                                target_->FillRectangle(D2D1::RectF(caretX, boxCy - 8.0f, caretX + 1.6f, boxCy + 8.0f), accentBrush_.Get());
+                            }
                         }
                     }
                 }
 
-                DrawLocalSendButton(L(LocalSendLayout::PinSendBtn(w)), L"Send", true, hoverKind == LocalSendHitKind::PinSend);
+                DrawLocalSendButton(L(LocalSendLayout::PinSendBtn(w)), L"Send", true, hoverAmount(LocalSendHitKind::PinSend));
 
                 if (!ls.pinError.empty()) {
                     if (ID2D1SolidColorBrush* errBrush = AcquireBrush(D2D1::ColorF(1.0f, 0.27f, 0.23f, 0.95f))) {
-                        DrawLine(ls.pinError, smallTextFormat_.Get(), rect.left + 16.0f, w - 32.0f, rect.top + 88.0f, errBrush);
+                        DrawLine(ls.pinError, smallTextFormat_.Get(), rect.left + 28.0f, w - 56.0f, rect.top + 93.0f, errBrush);
                     }
-                } else {
+                } else if (mutedBrush_) {
                     mutedBrush_->SetOpacity(0.68f);
-                    DrawLine(L"Press Enter to send", smallTextFormat_.Get(), rect.left + 16.0f, w - 32.0f, rect.top + 88.0f, mutedBrush_.Get());
+                    DrawLine(L"Press Enter to send", smallTextFormat_.Get(), rect.left + 28.0f, w - 56.0f, rect.top + 93.0f, mutedBrush_.Get());
                 }
                 break;
             }
 
             case LocalSendPhase::IncomingPrompt: {
-                if (h < 80.0f || w < 220.0f) break;
-                const D2D1_RECT_F badge = D2D1::RectF(rect.left + 16.0f, rect.top + 18.0f, rect.left + 58.0f, rect.top + 60.0f);
+                const D2D1_RECT_F badge = D2D1::RectF(rect.left + 20.0f, rect.top + 18.0f, rect.left + 62.0f, rect.top + 60.0f);
                 if (raisedStrongBrush_) {
-                    target_->FillRoundedRectangle(D2D1::RoundedRect(badge, 12.0f, 12.0f), raisedStrongBrush_.Get());
+                    target_->FillRoundedRectangle(D2D1::RoundedRect(badge, 14.0f, 14.0f), raisedStrongBrush_.Get());
                 }
-                accentBrush_->SetOpacity(0.95f);
-                DrawLocalSendDeviceIcon(ls.activePeerType,
-                                        D2D1::RectF(badge.left + 7.0f, badge.top + 7.0f, badge.right - 7.0f, badge.bottom - 7.0f),
-                                        accentBrush_.Get());
-                accentBrush_->SetOpacity(1.0f);
-
-                const float tx = rect.left + 70.0f;
-                const float tw = w - 86.0f;
-                textBrush_->SetOpacity(0.97f);
-                drawBoldLeft(ls.activePeerAlias.empty() ? std::wstring(L"Incoming transfer") : ls.activePeerAlias,
-                             tx, tw, rect.top + 26.0f, textBrush_.Get());
-                mutedBrush_->SetOpacity(0.84f);
-                DrawLine(ls.payloadSummary.empty() ? std::wstring(L"Incoming LocalSend transfer") : ls.payloadSummary,
-                         smallTextFormat_.Get(), tx, tw, rect.top + 44.0f, mutedBrush_.Get());
-                if (!ls.textPreview.empty()) {
-                    mutedBrush_->SetOpacity(0.70f);
-                    DrawLine(ls.textPreview, smallTextFormat_.Get(), tx, tw, rect.top + 60.0f, mutedBrush_.Get());
+                if (accentBrush_) {
+                    accentBrush_->SetOpacity(0.95f);
+                    DrawLocalSendDeviceIcon(ls.activePeerType,
+                                            D2D1::RectF(badge.left + 7.0f, badge.top + 7.0f, badge.right - 7.0f, badge.bottom - 7.0f),
+                                            accentBrush_.Get());
+                    accentBrush_->SetOpacity(1.0f);
                 }
 
-                DrawLocalSendButton(L(LocalSendLayout::IncomingDeclineBtn(w)), L"Decline", false, hoverKind == LocalSendHitKind::Decline);
-                DrawLocalSendButton(L(LocalSendLayout::IncomingAcceptBtn(w)), L"Accept", true, hoverKind == LocalSendHitKind::Accept);
+                const float tx = rect.left + 74.0f;
+                const float tw = w - 96.0f;
+                if (textBrush_) {
+                    textBrush_->SetOpacity(0.97f);
+                    drawBoldLeft(ls.activePeerAlias.empty() ? std::wstring(L"Incoming transfer") : ls.activePeerAlias,
+                                 tx, tw, rect.top + 26.0f, textBrush_.Get());
+                }
+                if (mutedBrush_) {
+                    mutedBrush_->SetOpacity(0.84f);
+                    DrawLine(ls.payloadSummary.empty() ? std::wstring(L"Incoming LocalSend transfer") : ls.payloadSummary,
+                             smallTextFormat_.Get(), tx, tw, rect.top + 44.0f, mutedBrush_.Get());
+                    if (!ls.textPreview.empty()) {
+                        mutedBrush_->SetOpacity(0.70f);
+                        DrawLine(ls.textPreview, smallTextFormat_.Get(), tx, tw, rect.top + 60.0f, mutedBrush_.Get());
+                    }
+                }
+
+                DrawLocalSendButton(L(LocalSendLayout::IncomingDeclineBtn(w)), L"Decline", false, hoverAmount(LocalSendHitKind::Decline));
+                DrawLocalSendButton(L(LocalSendLayout::IncomingAcceptBtn(w)), L"Accept", true, hoverAmount(LocalSendHitKind::Accept));
                 break;
             }
 
             case LocalSendPhase::Preparing:
             case LocalSendPhase::Uploading:
             case LocalSendPhase::Receiving: {
-                if (h < 60.0f || w < 200.0f) break;
-                const D2D1_RECT_F badge = D2D1::RectF(rect.left + 14.0f, rect.top + 15.0f, rect.left + 50.0f, rect.top + 51.0f);
-                if (raisedStrongBrush_) {
-                    target_->FillRoundedRectangle(D2D1::RoundedRect(badge, 10.0f, 10.0f), raisedStrongBrush_.Get());
-                }
-                DrawLocalSendLogo(badge, 1.0f);
+                const float compactAlpha = isTransfer ? SmoothStep01((58.0f - h) / 14.0f) : 0.0f;
+                const float fullAlpha = isTransfer ? SmoothStep01((h - 48.0f) / 18.0f) : 1.0f;
+                const float visFrac = ls.phase == LocalSendPhase::Preparing ? 0.0f : Clamp(localSendProgressVis_, 0.0f, 1.0f);
+                const int pct = static_cast<int>(std::lround(visFrac * 100.0f));
+                wchar_t pctBuf[16] = {};
+                swprintf_s(pctBuf, L"%d%%", pct);
 
-                const float tx = rect.left + 60.0f;
-                const float tw = w - 144.0f;
-                std::wstring line1;
-                const std::wstring peer = ls.activePeerAlias.empty() ? std::wstring(L"device") : ls.activePeerAlias;
-                if (ls.phase == LocalSendPhase::Preparing) line1 = L"Connecting to " + peer;
-                else if (ls.phase == LocalSendPhase::Uploading) line1 = L"Sending to " + peer;
-                else line1 = L"Receiving from " + peer;
-
-                std::wstring line2;
-                if (ls.phase == LocalSendPhase::Preparing) {
-                    line2 = ls.payloadSummary.empty() ? std::wstring(L"Waiting for acceptance...") : ls.payloadSummary;
-                } else {
-                    if (ls.fileCount > 1) {
-                        line2 = std::to_wstring(std::max(1, ls.currentFileIndex)) + L"/" +
-                                std::to_wstring(ls.fileCount) + L" \u00B7 ";
+                if (compactAlpha > 0.01f) {
+                    ID2D1Layer* subLayer = (compactAlpha < 0.995f) ? AcquireLayer() : nullptr;
+                    if (subLayer) {
+                        target_->PushLayer(D2D1::LayerParameters(rect, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                                  D2D1::IdentityMatrix(), compactAlpha, nullptr,
+                                                                  D2D1_LAYER_OPTIONS_NONE),
+                                           subLayer);
                     }
-                    line2 += ls.currentFileName.empty() ? ls.payloadSummary : ls.currentFileName;
-                }
-
-                textBrush_->SetOpacity(0.96f);
-                drawBoldLeft(line1, tx, tw, rect.top + 24.0f, textBrush_.Get());
-                mutedBrush_->SetOpacity(0.78f);
-                DrawLine(line2, smallTextFormat_.Get(), tx, tw, rect.top + 42.0f, mutedBrush_.Get());
-
-                DrawLocalSendButton(L(LocalSendLayout::ProgressCancelBtn(w)), L"Cancel", false, hoverKind == LocalSendHitKind::Cancel);
-
-                const D2D1_RECT_F track = D2D1::RectF(rect.left + 14.0f, rect.top + 61.0f, rect.right - 14.0f, rect.top + 66.0f);
-                if (ls.phase == LocalSendPhase::Preparing) {
-                    if (raisedStrongBrush_) {
-                        target_->FillRoundedRectangle(D2D1::RoundedRect(track, 2.5f, 2.5f), raisedStrongBrush_.Get());
-                    }
-                    const float span = (track.right - track.left) * 0.28f;
-                    const float phase = static_cast<float>(0.5 - 0.5 * std::cos(now * 2.8));
-                    const float segLeft = track.left + ((track.right - track.left) - span) * phase;
-                    if (accentBrush_) {
-                        accentBrush_->SetOpacity(0.92f);
-                        target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(segLeft, track.top, segLeft + span, track.bottom), 2.5f, 2.5f), accentBrush_.Get());
-                        accentBrush_->SetOpacity(1.0f);
-                    }
-                    mutedBrush_->SetOpacity(0.74f);
-                    DrawLine(L"Waiting for peer...", smallTextFormat_.Get(), rect.left + 14.0f, w - 28.0f, rect.top + 79.0f, mutedBrush_.Get());
-                } else {
-                    const float frac = ls.bytesTotal > 0 ? Clamp(static_cast<float>(double(ls.bytesTransferred) / double(ls.bytesTotal)), 0.0f, 1.0f) : 0.0f;
-                    const int pct = static_cast<int>(std::lround(frac * 100.0f));
-                    DrawAccentTrack(track, frac, 2.5f);
-                    std::wstring leftStat = LocalSendCore::FormatSpeed(ls.speedBps);
-                    if (ls.bytesTotal > 0) {
-                        leftStat += L" \u00B7 " + LocalSendCore::detail::FormatByteCount(ls.bytesTransferred) +
-                                    L" / " + LocalSendCore::detail::FormatByteCount(ls.bytesTotal);
-                    }
-                    mutedBrush_->SetOpacity(0.78f);
-                    DrawLine(leftStat, smallTextFormat_.Get(), rect.left + 14.0f, w - 84.0f, rect.top + 79.0f, mutedBrush_.Get());
-                    wchar_t pctBuf[16] = {};
-                    swprintf_s(pctBuf, L"%d%%", pct);
-                    if (smallTextFormat_) {
-                        smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                        smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        textBrush_->SetOpacity(0.92f);
-                        target_->DrawTextW(pctBuf, static_cast<UINT32>(wcslen(pctBuf)), smallTextFormat_.Get(),
-                                           D2D1::RectF(rect.right - 70.0f, rect.top + 70.0f, rect.right - 14.0f, rect.top + 88.0f),
+                    DrawLocalSendProgressRing(D2D1::Point2F(rect.left + 22.0f, cy), 9.5f, visFrac, 2.6f);
+                    if (boldTextFormat_ && textBrush_) {
+                        textBrush_->SetOpacity(0.96f);
+                        const D2D1_RECT_F pctBox = D2D1::RectF(rect.left + 36.0f, rect.top, rect.right - 12.0f, rect.bottom);
+                        target_->DrawTextW(pctBuf, static_cast<UINT32>(wcslen(pctBuf)), boldTextFormat_.Get(), pctBox,
                                            textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                        smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                        smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                     }
+                    if (subLayer) target_->PopLayer();
+                }
+
+                if (fullAlpha > 0.01f) {
+                    ID2D1Layer* subLayer = (fullAlpha < 0.995f) ? AcquireLayer() : nullptr;
+                    if (subLayer) {
+                        target_->PushLayer(D2D1::LayerParameters(rect, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                                  D2D1::IdentityMatrix(), fullAlpha, nullptr,
+                                                                  D2D1_LAYER_OPTIONS_NONE),
+                                           subLayer);
+                    }
+
+                    const D2D1_RECT_F badge = D2D1::RectF(rect.left + 20.0f, rect.top + 16.0f, rect.left + 60.0f, rect.top + 56.0f);
+                    if (raisedStrongBrush_) {
+                        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rect.left + 40.0f, rect.top + 36.0f), 20.0f, 20.0f),
+                                             raisedStrongBrush_.Get());
+                    }
+                    DrawLocalSendLogo(D2D1::RectF(badge.left + 6.0f, badge.top + 6.0f, badge.right - 6.0f, badge.bottom - 6.0f),
+                                      1.0f, static_cast<float>(now * 0.22));
+
+                    const float tx = rect.left + 70.0f;
+                    const float tw = w - 162.0f;
+                    std::wstring line1;
+                    const std::wstring peer = ls.activePeerAlias.empty() ? std::wstring(L"device") : ls.activePeerAlias;
+                    if (ls.phase == LocalSendPhase::Preparing) line1 = L"Connecting to " + peer;
+                    else if (ls.phase == LocalSendPhase::Uploading) line1 = L"Sending to " + peer;
+                    else line1 = L"Receiving from " + peer;
+
+                    std::wstring line2;
+                    if (ls.phase == LocalSendPhase::Preparing) {
+                        line2 = ls.payloadSummary.empty() ? std::wstring(L"Waiting for acceptance...") : ls.payloadSummary;
+                    } else {
+                        if (ls.fileCount > 1) {
+                            line2 = std::to_wstring(std::max(1, ls.currentFileIndex)) + L"/" +
+                                    std::to_wstring(ls.fileCount) + L" \u00B7 ";
+                        }
+                        line2 += ls.currentFileName.empty() ? ls.payloadSummary : ls.currentFileName;
+                    }
+
+                    if (textBrush_) {
+                        textBrush_->SetOpacity(0.96f);
+                        drawBoldLeft(line1, tx, tw, rect.top + 26.0f, textBrush_.Get());
+                    }
+                    if (mutedBrush_) {
+                        mutedBrush_->SetOpacity(0.78f);
+                        DrawLine(line2, smallTextFormat_.Get(), tx, tw, rect.top + 44.0f, mutedBrush_.Get());
+                    }
+
+                    DrawLocalSendButton(L(LocalSendLayout::ProgressCancelBtn(w)), L"Cancel", false, hoverAmount(LocalSendHitKind::Cancel));
+
+                    const D2D1_RECT_F track = D2D1::RectF(rect.left + 26.0f, rect.top + 64.0f, rect.right - 26.0f, rect.top + 69.0f);
+                    if (ls.phase == LocalSendPhase::Preparing) {
+                        if (raisedStrongBrush_) {
+                            target_->FillRoundedRectangle(D2D1::RoundedRect(track, 2.5f, 2.5f), raisedStrongBrush_.Get());
+                        }
+                        const float span = (track.right - track.left) * 0.28f;
+                        const float phase = static_cast<float>(0.5 - 0.5 * std::cos(now * 2.8));
+                        const float segLeft = track.left + ((track.right - track.left) - span) * phase;
+                        if (accentBrush_) {
+                            accentBrush_->SetOpacity(0.92f);
+                            target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(segLeft, track.top, segLeft + span, track.bottom), 2.5f, 2.5f), accentBrush_.Get());
+                            accentBrush_->SetOpacity(1.0f);
+                        }
+                        if (mutedBrush_) {
+                            mutedBrush_->SetOpacity(0.74f);
+                            DrawLine(L"Waiting for peer...", smallTextFormat_.Get(), rect.left + 26.0f, w - 52.0f, rect.top + 80.0f, mutedBrush_.Get());
+                        }
+                    } else {
+                        DrawAccentTrack(track, visFrac, 2.5f);
+                        std::wstring leftStat = LocalSendCore::FormatSpeed(ls.speedBps);
+                        if (ls.bytesTotal > 0) {
+                            leftStat += L" \u00B7 " + LocalSendCore::detail::FormatByteCount(ls.bytesTransferred) +
+                                        L" / " + LocalSendCore::detail::FormatByteCount(ls.bytesTotal);
+                        }
+                        if (mutedBrush_) {
+                            mutedBrush_->SetOpacity(0.78f);
+                            DrawLine(leftStat, smallTextFormat_.Get(), rect.left + 26.0f, w - 102.0f, rect.top + 80.0f, mutedBrush_.Get());
+                        }
+                        if (smallTextFormat_ && textBrush_) {
+                            smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                            smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            textBrush_->SetOpacity(0.92f);
+                            target_->DrawTextW(pctBuf, static_cast<UINT32>(wcslen(pctBuf)), smallTextFormat_.Get(),
+                                               D2D1::RectF(rect.right - 76.0f, rect.top + 72.0f, rect.right - 26.0f, rect.top + 88.0f),
+                                               textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                            smallTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                            smallTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                        }
+                    }
+
+                    if (subLayer) target_->PopLayer();
                 }
                 break;
             }
@@ -35388,8 +35638,16 @@ class Renderer {
             default:
                 break;
         }
-        textBrush_->SetOpacity(0.96f);
-        mutedBrush_->SetOpacity(0.75f);
+
+        target_->SetTransform(savedXform);
+        if (masked) {
+            target_->PopLayer();
+        } else {
+            target_->PopAxisAlignedClip();
+        }
+        if (textBrush_) textBrush_->SetOpacity(0.96f);
+        if (mutedBrush_) mutedBrush_->SetOpacity(0.75f);
+        if (accentBrush_) accentBrush_->SetOpacity(1.0f);
     }
 
     void DrawFileTrayDashboard(const SharedState& state, D2D1_RECT_F rect,
@@ -43092,6 +43350,20 @@ class Renderer {
     ComPtr<ID2D1PathGeometry> clockPaths_[9];
     ShapeEntry shapeCache_[kShapeCacheSize];
     uint64_t shapeClock_ = 0;
+
+    // ── LocalSend cached stroke and animation state ─────────────────────────
+    ComPtr<ID2D1StrokeStyle> localSendDashStroke_;
+    LocalSendPhase localSendAnimPhase_ = LocalSendPhase::Idle;
+    float localSendPhaseMix_ = 1.0f;
+    float localSendDragMix_ = 0.0f;
+    float localSendHoverMix_ = 0.0f;
+    float localSendProgressVis_ = 0.0f;
+    double localSendAnimLastT_ = -1.0;
+    bool localSendTransitioning_ = false;
+    LocalSendHitKind localSendLastHoverKind_ = LocalSendHitKind::None;
+    int localSendLastHoverPeer_ = -1;
+    uint64_t localSendPrevBytesTotal_ = 0;
+    uint64_t localSendPrevBytesTransferred_ = 0;
 };
 
 Activity ActivityForKind(IslandKind kind, const Settings& settings, const SharedState& state) {
@@ -47307,7 +47579,10 @@ DWORD WINAPI RenderThreadProc(void*) {
              snapshot.localSend.phase == LocalSendPhase::Uploading ||
              snapshot.localSend.phase == LocalSendPhase::Receiving ||
              snapshot.localSend.phase == LocalSendPhase::PinPrompt ||
-             (snapshot.localSend.phase == LocalSendPhase::DropZone && snapshot.localSend.peers.empty()));
+             (snapshot.localSend.phase == LocalSendPhase::DropZone &&
+              (snapshot.localSend.peers.empty() ||
+               g_localSendDragOver.load(std::memory_order_relaxed))) ||
+             renderer->IsLocalSendTransitioning());
         const bool continuousAnimation =
             mediaAnimating || songIdAnimating || localSendAnimating || isTransientPill(primary.kind) ||
             (secondary && isTransientPill(secondary->kind)) ||
