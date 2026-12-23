@@ -267,6 +267,21 @@ bool TestParseLyricsFileWordEndMsAndLitChars() {
     return true;
 }
 
+bool TestNormalizeLyricsLabels() {
+    CHECK(NormalizeLyricsProviderLabel(L"lrc.red / BiniLyrics") == L"lrc.red");
+    CHECK(NormalizeLyricsProviderLabel(L"lrc.red") == L"lrc.red");
+    CHECK(NormalizeLyricsProviderLabel(L"LRCLIB") == L"LRCLIB");
+    CHECK(NormalizeLyricsProviderLabel(L"Spicy Lyrics") == L"Spicy Lyrics");
+    CHECK(NormalizeLyricsProviderLabel(L"") == L"");
+
+    CHECK(NormalizeLyricsAttributionText(L"Lyrics: lrc.red / BiniLyrics") == L"Lyrics: lrc.red");
+    CHECK(NormalizeLyricsAttributionText(L"Lyrics: lrc.red") == L"Lyrics: lrc.red");
+    CHECK(NormalizeLyricsAttributionText(L"Lyrics: LRCLIB") == L"Lyrics: LRCLIB");
+    CHECK(NormalizeLyricsAttributionText(L"Lyrics: Spicy Lyrics (maker)") == L"Lyrics: Spicy Lyrics (maker)");
+    CHECK(NormalizeLyricsAttributionText(L"") == L"");
+    return true;
+}
+
 void RunTest(const char* name, bool (*fn)()) {
     std::printf("RUN  %s\n", name);
     if (fn()) {
@@ -288,6 +303,7 @@ int main() {
     RunTest("TestPlaybackRateAndRateChange", TestPlaybackRateAndRateChange);
     RunTest("TestLocalUiScrubNotRevertedByStalePoll", TestLocalUiScrubNotRevertedByStalePoll);
     RunTest("TestParseLyricsFileWordEndMsAndLitChars", TestParseLyricsFileWordEndMsAndLitChars);
+    RunTest("TestNormalizeLyricsLabels", TestNormalizeLyricsLabels);
 
     std::printf("\nSummary: %d/%d passed\n", g_passed, g_passed + g_failed);
     return g_failed == 0 ? 0 : 1;

@@ -100,7 +100,7 @@ With **Illustrated clock** enabled under **Settings → Modules & Features**, ri
 - **Air Quality** is off by default. When enabled, weather refreshes send coordinates rounded to 0.1° to air-quality-api.open-meteo.com up to twice an hour. Disable Air Quality to stop these requests.
 - **Song recognition** uses an unofficial Shazam API on request. It sends an audio fingerprint, a timestamp, fixed coordinates (45° N, 2° E) and a fixed Europe/Paris time zone to amp.shazam.com, then fetches artwork only from subdomains of mzstatic.com or shazam.com. Disable Song recognition to turn it off. The request identifies the client as an Android app.
 - **Online game covers** are optional. Steam receives game titles inferred from transfers, including torrents, via store.steampowered.com. Artwork comes from shared.akamai.steamstatic.com. Leave online cover searches off to avoid these requests.
-- **Lyrics** sends track title, artist, album and duration only to enabled providers when displaying lyrics: Spicy Lyrics (`api.spicylyrics.org`, off by default and only with your own approved API key), lrc.red / BiniLyrics (`lrc.red`; the BiniLyrics endpoint now redirects to the same lrc.red backend, so it is one provider, not two duplicate requests), and LRCLIB (`lrclib.net`). Provider order is Spicy, then lrc.red / BiniLyrics, then LRCLIB; the search stops early only on real per-word or per-syllable timing. Disable lyrics views or a provider to stop its lookups.
+- **Lyrics** sends track title, artist, album and duration only to enabled providers when displaying lyrics: Spicy Lyrics (`api.spicylyrics.org`, off by default and only with your own approved API key), lrc.red (`lrc.red`), and LRCLIB (`lrclib.net`). Provider order is Spicy, then lrc.red, then LRCLIB; the search stops early only on real per-word or per-syllable timing. Disable lyrics views or a provider to stop its lookups.
 - **Quick Lookup** sends submitted text to en.wiktionary.org, en.wikipedia.org or api.dictionaryapi.dev. Leave Quick Lookup off to disable it.
 - **LocalSend** is off by default. When enabled, it communicates exclusively on your local network (no external internet servers) using UDP multicast (`224.0.0.167:53317`) for nearby device discovery and TCP HTTP/HTTPS (default port `53317`, fallback `53318–53327`) for transfers. Enabling receiving listens for incoming LAN connections and may trigger a standard Windows Defender Firewall inbound prompt; turn off LocalSend receive to run in send-only mode, or disable LocalSend to stop all LocalSend network activity.
 
@@ -114,10 +114,10 @@ Per-app rates need Windows 11 24H2 or later and a 64-bit Windhawk host such as W
 
 **Why it matters:** instant lyrics, less load on provider servers, tiny disk footprint, and you can wipe it anytime.
 
-- **Sources:** [Spicy Lyrics](https://spicylyrics.org) (optional, bring your own approved key), [lrc.red](https://lrc.red) / BiniLyrics (BiniLyrics now redirects to lrc.red, so both names share one backend), and [LRCLIB](https://lrclib.net). The active provider and any required uploader/maker credit are shown with the lyrics; right-click the island to open the attribution link.
+- **Sources:** [Spicy Lyrics](https://spicylyrics.org) (optional, bring your own approved key), [lrc.red](https://lrc.red), and [LRCLIB](https://lrclib.net). The active provider and any required uploader/maker credit are shown with the lyrics; right-click the island to open the attribution link.
 - **Where:** inside the mod's storage folder (`lyrics` subfolder), one small file per song and provider configuration.
 - **What's inside:** when fetching lyrics, the title, artist, album, and duration of the track being shown are sent to enabled providers to look up matching lyrics. The retrieved lyrics, provider/attribution metadata, and track metadata are then saved locally in the cache on your PC. A Spicy API key, if you enter one, is stored in Windhawk mod settings, is sent only as an Authorization header to `api.spicylyrics.org`, and is never written into the lyrics cache or logs.
-- **Size & expiry:** capped at 25 MB by default (10 / 25 / 100 MB or Off in settings); the least recently used files are deleted first. Only songs that have lyrics are cached. Spicy entries expire after at most 30 days; lrc.red / BiniLyrics and LRCLIB entries after at most 90 days. Songs without lyrics and failed requests are never saved. Changing the enabled providers bypasses the old configuration's cache entry and fetches again.
+- **Size & expiry:** capped at 25 MB by default (10 / 25 / 100 MB or Off in settings); the least recently used files are deleted first. Only songs that have lyrics are cached. Spicy entries expire after at most 30 days; lrc.red and LRCLIB entries after at most 90 days. Songs without lyrics and failed requests are never saved. Changing the enabled providers bypasses the old configuration's cache entry and fetches again.
 - **Turn it off:** Mod Settings > Modules > "Lyrics cache (disk)", or set the size limit to Off. Lyrics are then not read from or written to disk at all.
 - **Clear it:** right-click the island > "Clear lyrics cache" (shows how many songs and how much space it uses).
 - **By hand:** you can clear or delete the cache at any time. It is stored in Windhawk's mod storage and is automatically cleaned up if the mod is uninstalled.
@@ -556,7 +556,7 @@ We love community contributions! To ensure high-quality updates, please follow t
     $description: Adds a lyrics button to the media player controls to toggle an immersive lyrics view over the media tab. Can also be toggled from the right-click menu.
   - Lyrics: false
     $name: Lyrics module
-    $description: "Shows synced lyrics for the current track while the island is expanded. Providers are tried in this order when enabled: Spicy Lyrics (own key required), lrc.red / BiniLyrics, then LRCLIB. Scroll to the Lyrics tab to view them."
+    $description: "Shows synced lyrics for the current track while the island is expanded. Providers are tried in this order when enabled: Spicy Lyrics (own key required), lrc.red, then LRCLIB. Scroll to the Lyrics tab to view them."
   - LyricsProviderSpicy: false
     $name: Lyrics provider - Spicy Lyrics
     $description: "Off by default. Spicy Lyrics API access is invitation/approved-app only and needs your own API key below; no key is bundled. A native client also needs explicit no-Origin client access or an appropriate approved key from Spicy. When enabled with a key, title, artist, album and duration are sent to api.spicylyrics.org. Attribution is shown with the lyrics and cached Spicy lyrics expire within 30 days."
@@ -564,8 +564,8 @@ We love community contributions! To ensure high-quality updates, please follow t
     $name: Spicy Lyrics API key (your own)
     $description: "Bring your own approved Spicy Lyrics API key. Stored in Windhawk mod settings, sent only to api.spicylyrics.org as an Authorization Bearer header, never logged and never written to the lyrics cache. Leave blank to keep Spicy disabled in practice. Do not share a secret key."
   - LyricsProviderLrcRed: true
-    $name: Lyrics provider - lrc.red / BiniLyrics
-    $description: "On by default. BiniLyrics now redirects to lrc.red, so this is one provider using the same backend, not two duplicate requests. Title, artist, album and duration are sent to lrc.red (the BiniLyrics-compatible endpoint is only a fallback). Lyrics are credited to lrc.red / BiniLyrics with a link in the right-click menu."
+    $name: Lyrics provider - lrc.red
+    $description: "On by default. Title, artist, album and duration are sent to lrc.red. Lyrics are credited to lrc.red with a link in the right-click menu."
   - LyricsProviderContactEmail: ""
     $name: Lyrics provider contact email (lrc.red)
     $description: "Optional but recommended by lrc.red: your contact email is included in the identifying User-Agent sent to lrc.red, together with the app name and project link. Leave blank if you do not want to send an email; no address is invented for you."
@@ -15651,6 +15651,26 @@ struct LyricsLine {
     int64_t endMs = -1;              // when the singing of this line ends (LRCLIB lyricsfile), -1 = unknown
     std::vector<LyricsWord> words;   // per-word start times (LRCLIB lyricsfile), empty = line timing only
 };
+
+inline std::wstring NormalizeLegacyLrcRedSuffix(std::wstring text) {
+    static constexpr wchar_t kLegacy[] = L"lrc.red / BiniLyrics";
+    static constexpr size_t kLegacyLen = (sizeof(kLegacy) / sizeof(kLegacy[0])) - 1;
+    static constexpr wchar_t kModern[] = L"lrc.red";
+    size_t pos = 0;
+    while ((pos = text.find(kLegacy, pos)) != std::wstring::npos) {
+        text.replace(pos, kLegacyLen, kModern);
+        pos += 7;
+    }
+    return text;
+}
+
+inline std::wstring NormalizeLyricsProviderLabel(std::wstring label) {
+    return NormalizeLegacyLrcRedSuffix(std::move(label));
+}
+
+inline std::wstring NormalizeLyricsAttributionText(std::wstring text) {
+    return NormalizeLegacyLrcRedSuffix(std::move(text));
+}
 // ==LyricsModelCore end==
 
 // Immutable, shared lyric lines. Same read API as the vector it replaces, so
@@ -15680,7 +15700,7 @@ struct LyricsSnapshot {
     bool fetching = false;
     std::wstring matchedTitle;
     std::wstring matchedArtist;
-    std::wstring provider;          // display name, e.g. "lrc.red / BiniLyrics"
+    std::wstring provider;          // display name, e.g. "lrc.red"
     std::wstring attributionText;   // visible credit shown with the lyrics
     std::wstring attributionUrl;    // validated https link for the right-click menu
     bool wordSynced = false;        // at least one line carries real word/syllable timing
@@ -24042,7 +24062,7 @@ bool ParseEntry(const std::string& data, Entry* out) {
         } else if (key == "ttl") {
             e.ttlSec = static_cast<int64_t>(strtoll(val.c_str(), nullptr, 10));
         } else if (key == "provider") {
-            e.provider = Utf8ToWide(val.substr(0, 128));
+            e.provider = NormalizeLyricsProviderLabel(Utf8ToWide(val.substr(0, 128)));
         } else if (key == "cfg") {
             e.configSignature = Utf8ToWide(val.substr(0, 128));
         } else if (key == "synced") {
@@ -24052,7 +24072,7 @@ bool ParseEntry(const std::string& data, Entry* out) {
         } else if (key == "quality") {
             e.quality = std::clamp(static_cast<int>(strtol(val.c_str(), nullptr, 10)), -1, 3);
         } else if (key == "attribution") {
-            e.attributionText = Utf8ToWide(val.substr(0, 1024));
+            e.attributionText = NormalizeLyricsAttributionText(Utf8ToWide(val.substr(0, 1024)));
         } else if (key == "attributionUrl") {
             e.attributionUrl = Utf8ToWide(val.substr(0, 512));
             if (!IsSafeLyricsAttributionUrl(e.attributionUrl)) e.attributionUrl.clear();
@@ -25204,8 +25224,8 @@ LyricsProviderOutcome FetchLrcCandidate(const LrcCandidate& cand,
     pick.wordSynced = wordSynced;
     pick.quality = wordSynced ? ((byModel || cand.durDiff > 3) ? 2 : 3) : (synced ? 1 : 0);
     pick.score = cand.score;
-    pick.provider = L"lrc.red / BiniLyrics";
-    pick.attributionText = L"Lyrics: lrc.red / BiniLyrics";
+    pick.provider = L"lrc.red";
+    pick.attributionText = L"Lyrics: lrc.red";
     pick.attributionUrl = L"https://lrc.red/s/" + isrc;
     pick.ttlSec = LyricsCache::kFoundTtlSec;
     pick.lines = std::move(lines);
@@ -39905,8 +39925,7 @@ class Renderer {
         const float inv = 1.0f - t;
         const float e = 1.0f - inv * inv * inv;
 
-        const bool showAttribution = lyricsUsable && !state.lyrics.attributionText.empty();
-        const float cy = (area.top + area.bottom) * 0.5f - (showAttribution ? 5.0f : 0.0f);
+        const float cy = (area.top + area.bottom) * 0.5f;
         target_->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
         // Outgoing line: rises and fades a bit faster than the new one arrives.
@@ -40001,13 +40020,6 @@ class Renderer {
                 target_->DrawTextLayout(D2D1::Point2F(x + titleCycle, y), c.layout.Get(),
                                         textBrush_.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
-        }
-
-        if (showAttribution) {
-            DrawLyricsAttribution(
-                state.lyrics.attributionText,
-                D2D1::RectF(area.left, area.bottom - 13.0f, area.right, area.bottom + 1.0f),
-                alpha * 0.52f, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
 
         target_->PopAxisAlignedClip();
