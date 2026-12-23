@@ -14948,6 +14948,304 @@ class PixelsRef {
     std::shared_ptr<const BitmapPixels> p_;
 };
 
+// ==MediaTimelineCore begin==
+namespace MediaTimelineCore {
+
+constexpr int64_t kTicksPerMs = 10000LL;
+constexpr int64_t kTicksPerSec = 10000000LL;
+constexpr int64_t kDeadbandTicks = 120LL * kTicksPerMs;         // <= 120ms: ignore SMTC jitter
+constexpr int64_t kSlewMaxTicks = 2000LL * kTicksPerMs;         // <= 2.0s: smooth monotonic rate slew
+constexpr int64_t kConfirmToleranceTicks = 500LL * kTicksPerMs; // 0.5s tolerance for backward seek confirm
+constexpr int64_t kMinSlewDurationMs = 350LL;
+constexpr double kMaxSlewRateDelta = 0.40;                      // effective speed stays in [0.60x, 1.40x]
+constexpr double kMinPlaybackRate = 0.25;
+constexpr double kMaxPlaybackRate = 4.0;
+
+inline double SanitizePlaybackRate(double rate) {
+    if (!std::isfinite(rate) || rate < kMinPlaybackRate || rate > kMaxPlaybackRate) {
+        return 1.0;
+    }
+    return rate;
+}
+
+inline int64_t ClampTicks(int64_t ticks, int64_t endTicks) {
+    if (ticks < 0) ticks = 0;
+    if (endTicks > 0 && ticks > endTicks) ticks = endTicks;
+    return ticks;
+}
+
+inline double SmoothStep01Unit(double u) {
+    if (u <= 0.0) return 0.0;
+    if (u >= 1.0) return 1.0;
+    return u * u * (3.0 - 2.0 * u);
+}
+
+struct ClockAnchor {
+    bool playing = false;
+    int64_t positionTicks = 0;
+    int64_t endTicks = 0;
+    int64_t lastUpdatedTicks = 0;  // monotonic ms (GetTickCount64)
+    double playbackRate = 1.0;
+    int64_t slewTargetTicks = 0;   // signed correction smoothly applied over slewDurationMs
+    int64_t slewDurationMs = 0;    // 0 = no active slew
+    uint64_t scrubSeq = 0;         // incremented on local UI seek
+};
+
+inline int64_t EvaluatePositionTicks(const ClockAnchor& anchor, int64_t nowMs) {
+    if (!anchor.playing || anchor.lastUpdatedTicks <= 0) {
+        return ClampTicks(anchor.positionTicks, anchor.endTicks);
+    }
+    const int64_t elapsedMs = nowMs > anchor.lastUpdatedTicks ? (nowMs - anchor.lastUpdatedTicks) : 0;
+    const double rate = SanitizePlaybackRate(anchor.playbackRate);
+    const int64_t nominalDelta = static_cast<int64_t>(std::llround(static_cast<double>(elapsedMs) * kTicksPerMs * rate));
+    int64_t slewApplied = 0;
+    if (anchor.slewTargetTicks != 0) {
+        if (anchor.slewDurationMs > 0) {
+            const double u = static_cast<double>(elapsedMs) / static_cast<double>(anchor.slewDurationMs);
+            slewApplied = static_cast<int64_t>(std::llround(static_cast<double>(anchor.slewTargetTicks) * SmoothStep01Unit(u)));
+        } else {
+            slewApplied = anchor.slewTargetTicks;
+        }
+    }
+    return ClampTicks(anchor.positionTicks + nominalDelta + slewApplied, anchor.endTicks);
+}
+
+inline double EvaluatePositionSec(const ClockAnchor& anchor, int64_t nowMs) {
+    return static_cast<double>(EvaluatePositionTicks(anchor, nowMs)) / static_cast<double>(kTicksPerSec);
+}
+
+inline int64_t EvaluateCommittedTargetTicks(const ClockAnchor& anchor, int64_t nowMs) {
+    if (!anchor.playing || anchor.lastUpdatedTicks <= 0) {
+        return ClampTicks(anchor.positionTicks, anchor.endTicks);
+    }
+    const int64_t elapsedMs = nowMs > anchor.lastUpdatedTicks ? (nowMs - anchor.lastUpdatedTicks) : 0;
+    const double rate = SanitizePlaybackRate(anchor.playbackRate);
+    const int64_t nominalDelta = static_cast<int64_t>(std::llround(static_cast<double>(elapsedMs) * kTicksPerMs * rate));
+    return ClampTicks(anchor.positionTicks + nominalDelta + anchor.slewTargetTicks, anchor.endTicks);
+}
+
+inline int64_t ComputeSlewDurationMs(int64_t slewTicks, double rate) {
+    const double absSlewMs = std::fabs(static_cast<double>(slewTicks)) / static_cast<double>(kTicksPerMs);
+    if (absSlewMs <= 0.0) return 0;
+    const double safeRate = SanitizePlaybackRate(rate);
+    const double needed = (1.5 * absSlewMs) / (safeRate * kMaxSlewRateDelta);
+    return std::max<int64_t>(kMinSlewDurationMs, static_cast<int64_t>(std::ceil(needed)));
+}
+
+struct ReconcilerState {
+    int64_t lastAcceptedStamp = 0;
+    int64_t lastAcceptedRawPos = -1;
+    bool hasPendingBackwardSeek = false;
+    int64_t pendingSeekBaseline = -1;
+    int64_t pendingSeekTickMs = 0;
+    int64_t pendingSeekStamp = 0;
+    int64_t pendingSeekRawPos = -1;
+    uint64_t lastSeenScrubSeq = 0;
+
+    void ClearPending() {
+        hasPendingBackwardSeek = false;
+        pendingSeekBaseline = -1;
+        pendingSeekTickMs = 0;
+        pendingSeekStamp = 0;
+        pendingSeekRawPos = -1;
+    }
+
+    void ResetAll() {
+        lastAcceptedStamp = 0;
+        lastAcceptedRawPos = -1;
+        ClearPending();
+    }
+};
+
+struct SmtcSample {
+    bool sameTrack = false;
+    bool playing = false;
+    int64_t rawPos = 0;
+    int64_t endTicks = 0;
+    int64_t timelineStamp = 0;
+    int64_t nowWinRtTicks = 0;
+    int64_t nowMonotonicMs = 0;
+    double playbackRate = 1.0;
+};
+
+inline int64_t ExtrapolateSmtcPosition(const SmtcSample& s) {
+    const double rate = SanitizePlaybackRate(s.playbackRate);
+    int64_t np = s.rawPos;
+    if (s.playing && s.timelineStamp > 0 && s.rawPos >= 0 && (s.endTicks <= 0 || s.endTicks > s.rawPos)) {
+        const int64_t age = s.nowWinRtTicks - s.timelineStamp;
+        if (age > 0) {
+            const int64_t scaledAge = static_cast<int64_t>(std::llround(static_cast<double>(age) * rate));
+            if (scaledAge > 0) {
+                np = s.rawPos + scaledAge;
+            }
+        }
+    }
+    return ClampTicks(np, s.endTicks);
+}
+
+inline ClockAnchor Reconcile(const ClockAnchor& prev, const SmtcSample& sample, ReconcilerState& state) {
+    const double rate = SanitizePlaybackRate(sample.playbackRate);
+    const int64_t smtcPos = ExtrapolateSmtcPosition(sample);
+
+    if (sample.sameTrack && prev.scrubSeq != state.lastSeenScrubSeq) {
+        state.lastSeenScrubSeq = prev.scrubSeq;
+        state.ClearPending();
+    }
+
+    const bool sameTrackPlaying =
+        sample.sameTrack && sample.playing && prev.playing &&
+        sample.endTicks == prev.endTicks && prev.lastUpdatedTicks > 0;
+
+    if (!sameTrackPlaying) {
+        if (!sample.sameTrack) {
+            state.ResetAll();
+            state.lastSeenScrubSeq = prev.scrubSeq;
+        } else {
+            state.ClearPending();
+        }
+
+        if (sample.sameTrack && !sample.playing && !prev.playing && sample.endTicks == prev.endTicks &&
+            sample.timelineStamp == state.lastAcceptedStamp && sample.rawPos == state.lastAcceptedRawPos) {
+            ClockAnchor kept = prev;
+            kept.playbackRate = rate;
+            kept.slewTargetTicks = 0;
+            kept.slewDurationMs = 0;
+            return kept;
+        }
+
+        state.lastAcceptedStamp = sample.timelineStamp;
+        state.lastAcceptedRawPos = sample.rawPos;
+
+        ClockAnchor out;
+        out.playing = sample.playing;
+        out.positionTicks = smtcPos;
+        out.endTicks = sample.endTicks;
+        out.lastUpdatedTicks = sample.nowMonotonicMs;
+        out.playbackRate = rate;
+        out.slewTargetTicks = 0;
+        out.slewDurationMs = 0;
+        out.scrubSeq = prev.scrubSeq;
+        return out;
+    }
+
+    const int64_t renderedNow = EvaluatePositionTicks(prev, sample.nowMonotonicMs);
+    const int64_t committedTargetNow = EvaluateCommittedTargetTicks(prev, sample.nowMonotonicMs);
+    const bool rateChanged = std::fabs(rate - SanitizePlaybackRate(prev.playbackRate)) > 0.001;
+
+    if (!state.hasPendingBackwardSeek &&
+        sample.timelineStamp == state.lastAcceptedStamp &&
+        sample.rawPos == state.lastAcceptedRawPos) {
+        if (!rateChanged) {
+            return prev;
+        }
+        const int64_t remSlew = committedTargetNow - renderedNow;
+        ClockAnchor out = prev;
+        out.positionTicks = renderedNow;
+        out.lastUpdatedTicks = sample.nowMonotonicMs;
+        out.playbackRate = rate;
+        out.slewTargetTicks = remSlew;
+        out.slewDurationMs = ComputeSlewDurationMs(remSlew, rate);
+        return out;
+    }
+
+    const int64_t deltaFromTarget = smtcPos - committedTargetNow;
+    if (sample.endTicks > 0 && deltaFromTarget < -kSlewMaxTicks) {
+        bool confirmed = false;
+        if (state.hasPendingBackwardSeek) {
+            const int64_t dtMs = sample.nowMonotonicMs > state.pendingSeekTickMs
+                ? (sample.nowMonotonicMs - state.pendingSeekTickMs) : 0;
+            const int64_t expectedIfRealSeek = state.pendingSeekBaseline +
+                static_cast<int64_t>(std::llround(static_cast<double>(dtMs) * kTicksPerMs * rate));
+            const int64_t diff = smtcPos - expectedIfRealSeek;
+            const bool distinctUpdate =
+                sample.timelineStamp != state.pendingSeekStamp ||
+                sample.rawPos != state.pendingSeekRawPos;
+            const bool rawPosMovedFromAccepted =
+                state.pendingSeekRawPos != state.lastAcceptedRawPos;
+            const bool samePendingStaticAnchor =
+                !distinctUpdate && rawPosMovedFromAccepted && dtMs >= 400;
+
+            if ((distinctUpdate && (diff < 0 ? -diff : diff) < kConfirmToleranceTicks) ||
+                samePendingStaticAnchor) {
+                confirmed = true;
+            }
+        }
+
+        if (confirmed) {
+            state.ClearPending();
+            state.lastAcceptedStamp = sample.timelineStamp;
+            state.lastAcceptedRawPos = sample.rawPos;
+            ClockAnchor out;
+            out.playing = true;
+            out.positionTicks = smtcPos;
+            out.endTicks = sample.endTicks;
+            out.lastUpdatedTicks = sample.nowMonotonicMs;
+            out.playbackRate = rate;
+            out.slewTargetTicks = 0;
+            out.slewDurationMs = 0;
+            out.scrubSeq = prev.scrubSeq;
+            return out;
+        }
+
+        if (!state.hasPendingBackwardSeek ||
+            sample.timelineStamp != state.pendingSeekStamp ||
+            sample.rawPos != state.pendingSeekRawPos) {
+            state.hasPendingBackwardSeek = true;
+            state.pendingSeekBaseline = smtcPos;
+            state.pendingSeekTickMs = sample.nowMonotonicMs;
+            state.pendingSeekStamp = sample.timelineStamp;
+            state.pendingSeekRawPos = sample.rawPos;
+        }
+        return prev;
+    }
+
+    state.ClearPending();
+    state.lastAcceptedStamp = sample.timelineStamp;
+    state.lastAcceptedRawPos = sample.rawPos;
+
+    if (deltaFromTarget > kSlewMaxTicks) {
+        ClockAnchor out;
+        out.playing = true;
+        out.positionTicks = smtcPos;
+        out.endTicks = sample.endTicks;
+        out.lastUpdatedTicks = sample.nowMonotonicMs;
+        out.playbackRate = rate;
+        out.slewTargetTicks = 0;
+        out.slewDurationMs = 0;
+        out.scrubSeq = prev.scrubSeq;
+        return out;
+    }
+
+    if (std::llabs(deltaFromTarget) <= kDeadbandTicks) {
+        if (!rateChanged) {
+            return prev;
+        }
+        const int64_t remSlew = committedTargetNow - renderedNow;
+        ClockAnchor out = prev;
+        out.positionTicks = renderedNow;
+        out.lastUpdatedTicks = sample.nowMonotonicMs;
+        out.playbackRate = rate;
+        out.slewTargetTicks = remSlew;
+        out.slewDurationMs = ComputeSlewDurationMs(remSlew, rate);
+        return out;
+    }
+
+    const int64_t newSlewTicks = smtcPos - renderedNow;
+    ClockAnchor out;
+    out.playing = true;
+    out.positionTicks = renderedNow;
+    out.endTicks = sample.endTicks;
+    out.lastUpdatedTicks = sample.nowMonotonicMs;
+    out.playbackRate = rate;
+    out.slewTargetTicks = newSlewTicks;
+    out.slewDurationMs = ComputeSlewDurationMs(newSlewTicks, rate);
+    out.scrubSeq = prev.scrubSeq;
+    return out;
+}
+
+}  // namespace MediaTimelineCore
+// ==MediaTimelineCore end==
+
 struct MediaSnapshot {
     bool available = false;
     bool playing = false;
@@ -14968,7 +15266,29 @@ struct MediaSnapshot {
     int64_t positionTicks = 0;
     int64_t endTicks = 0;
     int64_t lastUpdatedTicks = 0;
+    double playbackRate = 1.0;
+    int64_t slewTargetTicks = 0;
+    int64_t slewDurationMs = 0;
+    uint64_t scrubSeq = 0;
 };
+
+inline MediaTimelineCore::ClockAnchor MediaClockAnchorOf(const MediaSnapshot& m) {
+    MediaTimelineCore::ClockAnchor a;
+    a.playing = m.playing;
+    a.positionTicks = m.positionTicks;
+    a.endTicks = m.endTicks;
+    a.lastUpdatedTicks = m.lastUpdatedTicks;
+    a.playbackRate = m.playbackRate;
+    a.slewTargetTicks = m.slewTargetTicks;
+    a.slewDurationMs = m.slewDurationMs;
+    a.scrubSeq = m.scrubSeq;
+    return a;
+}
+
+inline double CurrentMediaPositionSec(const MediaSnapshot& m) {
+    return MediaTimelineCore::EvaluatePositionSec(
+        MediaClockAnchorOf(m), static_cast<int64_t>(GetTickCount64()));
+}
 
 // One SMTC media session the dock can switch to.
 struct MediaSourceInfo {
@@ -15318,9 +15638,11 @@ struct ClipRow {
     PixelsRef thumb;  // a picture's thumbnail, or the first copied file's icon
 };
 
+// ==LyricsModelCore begin==
 struct LyricsWord {
     uint32_t charStart = 0;  // index into LyricsLine::text where the word begins
     int64_t startMs = 0;
+    int64_t endMs = -1;      // authentic per-word end time when supplied by provider, -1 = unknown
 };
 
 struct LyricsLine {
@@ -15329,6 +15651,7 @@ struct LyricsLine {
     int64_t endMs = -1;              // when the singing of this line ends (LRCLIB lyricsfile), -1 = unknown
     std::vector<LyricsWord> words;   // per-word start times (LRCLIB lyricsfile), empty = line timing only
 };
+// ==LyricsModelCore end==
 
 // Immutable, shared lyric lines. Same read API as the vector it replaces, so
 // the drawing code (empty / size / operator[]) is unchanged.
@@ -20729,21 +21052,37 @@ DWORD WINAPI MediaThreadProc(void*) {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
     using Manager = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+    using Session = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession;
     using PlaybackStatus = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 
     Manager manager{nullptr};
+    Session boundSession{nullptr};
+    Session::TimelinePropertiesChanged_revoker timelineRevoker;
+    Session::PlaybackInfoChanged_revoker playbackRevoker;
+    Session::MediaPropertiesChanged_revoker mediaPropsRevoker;
+    auto threadAlive = std::make_shared<std::atomic<bool>>(true);
+    auto unbindSession = [&]() {
+        timelineRevoker.revoke();
+        playbackRevoker.revoke();
+        mediaPropsRevoker.revoke();
+        boundSession = nullptr;
+    };
+
     bool loggedUnavailable = false;
-    int64_t pendingSeekBaseline = -1;  // guards against bogus "went backwards" readings
+    MediaTimelineCore::ReconcilerState timelineReconciler;
     MediaSourceTracker sourceTracker;
-    ULONGLONG pendingSeekBaselineTickCount = 0;
 
     double nextArtCheck = 0.0;
     double artSettleUntil = 0.0;
     std::vector<uint8_t> lastThumbnail;
+    ULONGLONG lastPollTick = 0;
     while (WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
+        lastPollTick = GetTickCount64();
         MediaSnapshot next;
         std::vector<MediaSourceInfo> newSources;
         bool gotSources = false;
+        uint64_t capturedScrubSeq = 0;
+        bool hasTimelineAnchor = false;
 
         try {
             if (!manager) {
@@ -20757,91 +21096,80 @@ DWORD WINAPI MediaThreadProc(void*) {
                     : GetPreferredMediaSource();
                 auto session = SelectActiveMediaSession(manager, chosenAumid);
                 if (session) {
+                    if (session != boundSession) {
+                        unbindSession();
+                        boundSession = session;
+                        try {
+                            timelineRevoker = session.TimelinePropertiesChanged(
+                                winrt::auto_revoke, [threadAlive](auto const&, auto const&) {
+                                    if (threadAlive->load(std::memory_order_relaxed) && g_mediaRefreshEvent) {
+                                        SetEvent(g_mediaRefreshEvent);
+                                    }
+                                });
+                            playbackRevoker = session.PlaybackInfoChanged(
+                                winrt::auto_revoke, [threadAlive](auto const&, auto const&) {
+                                    if (threadAlive->load(std::memory_order_relaxed) && g_mediaRefreshEvent) {
+                                        SetEvent(g_mediaRefreshEvent);
+                                    }
+                                });
+                            mediaPropsRevoker = session.MediaPropertiesChanged(
+                                winrt::auto_revoke, [threadAlive](auto const&, auto const&) {
+                                    if (threadAlive->load(std::memory_order_relaxed) && g_mediaRefreshEvent) {
+                                        SetEvent(g_mediaRefreshEvent);
+                                    }
+                                });
+                        } catch (...) {
+                            // Some unpackaged/legacy sessions may refuse event subscriptions.
+                        }
+                    }
+
                     auto properties = session.TryGetMediaPropertiesAsync().get();
                     auto playback = session.GetPlaybackInfo();
                     auto timeline = session.GetTimelineProperties();
 
                     next.available = true;
                     next.playing = playback.PlaybackStatus() == PlaybackStatus::Playing;
+                    double playbackRate = 1.0;
+                    if (auto rateRef = playback.PlaybackRate()) {
+                        playbackRate = MediaTimelineCore::SanitizePlaybackRate(rateRef.Value());
+                    }
                     next.title = properties.Title().c_str();
                     next.artist = properties.Artist().c_str();
                     next.albumTitle = properties.AlbumTitle().c_str();
 
                     next.sourceAppUserModelId = session.SourceAppUserModelId().c_str();
                     if (timeline) {
-                        const int64_t rawPos = timeline.Position().count();
-                        int64_t np = rawPos;
-                        int64_t ne = timeline.EndTime().count();
-                        const bool npP = next.playing;
-                        const auto updated = timeline.LastUpdatedTime();
-                        next.timelineStamp = updated.time_since_epoch().count();
-                        if (npP && next.timelineStamp > 0 && ne > rawPos && rawPos >= 0) {
-                            const int64_t age = (winrt::clock::now() - updated).count();
-                            if (age > 0 && age < ne - rawPos) np += age;
-                        }
+                        const int64_t nowWinRtTicks = winrt::clock::now().time_since_epoch().count();
+                        const int64_t nowMonotonicMs = static_cast<int64_t>(GetTickCount64());
+
+                        MediaTimelineCore::SmtcSample sample;
+                        sample.playing = next.playing;
+                        sample.rawPos = timeline.Position().count();
+                        sample.endTicks = timeline.EndTime().count();
+                        sample.timelineStamp = timeline.LastUpdatedTime().time_since_epoch().count();
+                        sample.nowWinRtTicks = nowWinRtTicks;
+                        sample.nowMonotonicMs = nowMonotonicMs;
+                        sample.playbackRate = playbackRate;
 
                         std::lock_guard lock(g_stateMutex);
-                        // Some sources (notably the Spotify desktop app) refresh LastUpdatedTime
-                        // without moving Position(), which makes the estimate jump backwards.
-                        // Hold off until a second poll confirms it is a real seek.
-                        constexpr int64_t kJitterToleranceTicks = 15000000LL;   // 1.5s
-                        constexpr int64_t kConfirmToleranceTicks = 5000000LL;   // 0.5s
-                        const bool sameTrackPlaying =
-                            npP && next.title == g_state.media.title && next.artist == g_state.media.artist &&
-                            next.sourceAppUserModelId == g_state.media.sourceAppUserModelId && g_state.media.playing && ne == g_state.media.endTicks;
+                        capturedScrubSeq = g_state.media.scrubSeq;
+                        sample.sameTrack =
+                            next.title == g_state.media.title &&
+                            next.artist == g_state.media.artist &&
+                            next.sourceAppUserModelId == g_state.media.sourceAppUserModelId;
 
-                        // A player may publish the same position for minutes. Keep our
-                        // running clock (including local seeks) until the session actually changes.
-                        if (sameTrackPlaying && pendingSeekBaseline < 0 && ne > 0 && next.timelineStamp == g_state.media.timelineStamp &&
-                            rawPos == g_state.media.reportedPosition) {
-                            np = std::min<int64_t>(ne, g_state.media.positionTicks +
-                                (static_cast<int64_t>(GetTickCount64()) - g_state.media.lastUpdatedTicks) * 10000);
-                        }
-                        next.reportedPosition = rawPos;
-                        if (sameTrackPlaying && ne > 0 && np < ne) {
-                            const int64_t predictedNow = g_state.media.positionTicks +
-                                (static_cast<int64_t>(GetTickCount64()) - g_state.media.lastUpdatedTicks) * 10000;
-
-                            if (np < predictedNow - kJitterToleranceTicks) {
-                                const ULONGLONG nowTicks64 = GetTickCount64();
-                                bool confirmed = false;
-                                if (pendingSeekBaseline >= 0) {
-                                    const int64_t expectedIfRealSeek = pendingSeekBaseline +
-                                        (static_cast<int64_t>(nowTicks64) -
-                                         static_cast<int64_t>(pendingSeekBaselineTickCount)) * 10000;
-                                    const int64_t diff = np - expectedIfRealSeek;
-                                    if ((diff < 0 ? -diff : diff) < kConfirmToleranceTicks ||
-                                        (next.timelineStamp == g_state.media.timelineStamp &&
-                                         rawPos == g_state.media.reportedPosition)) {
-                                        confirmed = true;
-                                    }
-                                }
-
-                                if (confirmed) {
-                                    pendingSeekBaseline = -1;
-                                } else {
-                                    pendingSeekBaseline = np;
-                                    pendingSeekBaselineTickCount = nowTicks64;
-                                    np = predictedNow;
-                                }
-                            } else {
-                                pendingSeekBaseline = -1;
-                            }
-                        } else {
-                            pendingSeekBaseline = -1;
-                        }
-                        if (next.sourceAppUserModelId != g_state.media.sourceAppUserModelId || next.title != g_state.media.title ||
-                            next.artist != g_state.media.artist || np != g_state.media.positionTicks ||
-                            ne != g_state.media.endTicks ||
-                            npP != g_state.media.playing) {
-                            next.positionTicks = np;
-                            next.endTicks = ne;
-                            next.lastUpdatedTicks = GetTickCount64();
-                        } else {
-                            next.positionTicks = g_state.media.positionTicks;
-                            next.endTicks = g_state.media.endTicks;
-                            next.lastUpdatedTicks = g_state.media.lastUpdatedTicks;
-                        }
+                        const MediaTimelineCore::ClockAnchor reconciled =
+                            MediaTimelineCore::Reconcile(MediaClockAnchorOf(g_state.media), sample, timelineReconciler);
+                        next.positionTicks = reconciled.positionTicks;
+                        next.endTicks = reconciled.endTicks;
+                        next.lastUpdatedTicks = reconciled.lastUpdatedTicks;
+                        next.playbackRate = reconciled.playbackRate;
+                        next.slewTargetTicks = reconciled.slewTargetTicks;
+                        next.slewDurationMs = reconciled.slewDurationMs;
+                        next.scrubSeq = reconciled.scrubSeq;
+                        next.reportedPosition = timelineReconciler.lastAcceptedRawPos;
+                        next.timelineStamp = timelineReconciler.lastAcceptedStamp;
+                        hasTimelineAnchor = true;
                     }
 
                     next.sourceName = MediaSourceDisplayName(next.sourceAppUserModelId);
@@ -20986,9 +21314,14 @@ DWORD WINAPI MediaThreadProc(void*) {
                             // A disappearing stream must not tear down the media session.
                         }
                     }
+                } else {
+                    unbindSession();
+                    timelineReconciler.ResetAll();
                 }
             }
         } catch (...) {
+            unbindSession();
+            timelineReconciler.ResetAll();
             manager = nullptr;
             if (!loggedUnavailable) {
                 Wh_Log(L"WinRT media session unavailable; media module will fall back to idle.");
@@ -21019,6 +21352,18 @@ DWORD WINAPI MediaThreadProc(void*) {
                 if (!g_pinnedExpanded.load()) g_idleTab = 0;
             }
 
+            if (hasTimelineAnchor && g_state.media.scrubSeq != capturedScrubSeq &&
+                next.title == g_state.media.title &&
+                next.artist == g_state.media.artist &&
+                next.sourceAppUserModelId == g_state.media.sourceAppUserModelId) {
+                // Preserve a concurrent local UI scrub that landed during art decode.
+                next.positionTicks = g_state.media.positionTicks;
+                next.lastUpdatedTicks = g_state.media.lastUpdatedTicks;
+                next.slewTargetTicks = g_state.media.slewTargetTicks;
+                next.slewDurationMs = g_state.media.slewDurationMs;
+                next.scrubSeq = g_state.media.scrubSeq;
+            }
+
             if (!next.sourceIcon &&
                 next.sourceAppUserModelId == g_state.media.sourceAppUserModelId) {
                 next.sourceIcon = g_state.media.sourceIcon;
@@ -21039,9 +21384,19 @@ DWORD WINAPI MediaThreadProc(void*) {
         }
 
         HANDLE mediaWaits[2] = {g_stopEvent, g_mediaRefreshEvent};
-        WaitForMultipleObjects(g_mediaRefreshEvent ? 2 : 1, mediaWaits, FALSE, 1500);
+        const DWORD waitResult = WaitForMultipleObjects(g_mediaRefreshEvent ? 2 : 1, mediaWaits, FALSE, 1500);
+        if (waitResult == WAIT_OBJECT_0 + 1) {
+            // Debounce chatty SMTC event bursts to at most ~12.5 Hz.
+            const ULONGLONG elapsed = GetTickCount64() - lastPollTick;
+            if (elapsed < 80) {
+                WaitForSingleObject(g_stopEvent, static_cast<DWORD>(80 - elapsed));
+            }
+        }
     }
 
+    threadAlive->store(false, std::memory_order_relaxed);
+    unbindSession();
+    manager = nullptr;
     winrt::uninit_apartment();
     return 0;
 }
@@ -23078,6 +23433,7 @@ std::vector<LyricsLine> ParseSyncedLyrics(const std::wstring& text) {
 // LRCLIB's "lyricsfile" field (YAML): every line has start_ms / end_ms and, for word-synced songs, each
 // word's start_ms. Only the shape LRCLIB emits is read: "- text:" items under "lines:", with an optional
 // "words:" list of "- text:" items inside. Returns no lines if the timing is incomplete.
+// ==LyricsYamlCore begin==
 namespace LyricsFileYaml {
 
 // The file comes from the internet: bound what one response can make the parser hold.
@@ -23221,8 +23577,10 @@ std::vector<LyricsLine> ParseLyricsFile(const std::wstring& yaml) {
             const int64_t ms = static_cast<int64_t>(wcstoll(value.c_str(), nullptr, 10));
             if (wordField) line.words.back().startMs = ms;
             else line.timeMs = ms;
-        } else if (!wordField && KeyValue(content, L"end_ms", &value)) {
-            line.endMs = static_cast<int64_t>(wcstoll(value.c_str(), nullptr, 10));
+        } else if (KeyValue(content, L"end_ms", &value)) {
+            const int64_t ms = static_cast<int64_t>(wcstoll(value.c_str(), nullptr, 10));
+            if (wordField) line.words.back().endMs = ms;
+            else line.endMs = ms;
         } else if (!wordField && KeyValue(content, L"text", &value)) {
             line.text = LyricText(value);
         } else if (content == L"words:") {
@@ -23250,6 +23608,9 @@ std::vector<LyricsLine> ParseLyricsFile(const std::wstring& yaml) {
                 break;
             }
             line.words[w].charStart = static_cast<uint32_t>(at);
+            if (line.words[w].endMs <= line.words[w].startMs || line.words[w].endMs > kMaxMs) {
+                line.words[w].endMs = -1;
+            }
             pos = at + t.size();
             prevMs = line.words[w].startMs;
         }
@@ -23275,6 +23636,7 @@ std::vector<LyricsLine> ParseLyricsFile(const std::wstring& yaml) {
     }
     return out;
 }
+// ==LyricsYamlCore end==
 
 std::vector<LyricsLine> ParsePlainLyrics(const std::wstring& text) {
     std::vector<LyricsLine> lines;
@@ -23577,7 +23939,7 @@ std::wstring SingleLine(std::wstring s) {
 }
 
 // File layout (UTF-8):
-//   DIWLC 3            <- magic + format version (anything else = miss + delete)
+//   DIWLC 4            <- magic + format version (anything else = miss + delete)
 //   saved=<unix>       <- (PeekHeader relies on saved/status/ttl/provider near the top)
 //   status=found|notfound
 //   ttl=<sec>          <- provider cache lifetime (Spicy <= 30 days, others <= 90)
@@ -23591,12 +23953,11 @@ std::wstring SingleLine(std::wstring s) {
 //   title=... / artist=...   (informational only)
 //   ---
 //   body: synced -> "<timeMs>\t<endMs>\t<words>\t<text>\n" per line, plain -> "<text>\n" per line
-//         <words> = "<startMs>:<charStart>,..." (empty without word timing).
-// Version 2 entries (LRCLIB only, no provider/attribution/config) are treated as
-// misses and deleted, so the first play after upgrading refetches with providers.
+//         <words> = "<startMs>:<charStart>[:<endMs>],..." (empty without word timing).
+// Older entries are treated as misses and deleted, so the first play after upgrading refetches.
 std::string SerializeEntry(const Entry& e, const std::wstring& title, const std::wstring& artist) {
     std::string out;
-    out += "DIWLC 3\n";
+    out += "DIWLC 4\n";
     out += "saved=" + std::to_string(e.savedAt) + "\n";
     out += (e.status == Status::Found) ? "status=found\n" : "status=notfound\n";
     out += "ttl=" + std::to_string(EffectiveTtlSec(e)) + "\n";
@@ -23627,6 +23988,10 @@ std::string SerializeEntry(const Entry& e, const std::wstring& title, const std:
                     body += std::to_wstring(line.words[w].startMs);
                     body += L':';
                     body += std::to_wstring(line.words[w].charStart);
+                    if (line.words[w].endMs > line.words[w].startMs) {
+                        body += L':';
+                        body += std::to_wstring(line.words[w].endMs);
+                    }
                 }
                 body += L'\t';
             }
@@ -23655,7 +24020,7 @@ bool ParseEntry(const std::string& data, Entry* out) {
     };
 
     std::string line;
-    if (!nextLine(&line) || line != "DIWLC 3") return false;
+    if (!nextLine(&line) || line != "DIWLC 4") return false;
 
     Entry e;
     bool haveSaved = false, haveStatus = false, haveLoose = false, haveFull = false, headerEnded = false;
@@ -23739,6 +24104,11 @@ bool ParseEntry(const std::string& data, Entry* out) {
                     const unsigned long ch = wcstoul(item.c_str() + colon + 1, nullptr, 10);
                     if (ch > ll.text.size()) return false;
                     w.charStart = static_cast<uint32_t>(ch);
+                    const size_t colon2 = item.find(L':', colon + 1);
+                    if (colon2 != std::wstring::npos) {
+                        w.endMs = static_cast<int64_t>(wcstoll(item.c_str() + colon2 + 1, nullptr, 10));
+                        if (w.endMs <= w.startMs || w.endMs > kMaxCachedMs) w.endMs = -1;
+                    }
                     if (w.startMs < 0 || w.startMs > kMaxCachedMs ||
                         (!ll.words.empty() && (w.charStart < ll.words.back().charStart ||
                                                w.startMs < ll.words.back().startMs))) {
@@ -23909,7 +24279,7 @@ bool PeekHeader(const std::wstring& path, int64_t* savedAt, bool* found, int64_t
     if (!ok || got < 24) return false;
     buf[got] = '\0';
 
-    static const char kMagicLine[] = "DIWLC 3\n";
+    static const char kMagicLine[] = "DIWLC 4\n";
     if (strncmp(buf, kMagicLine, sizeof(kMagicLine) - 1) != 0) return false;
     const char* p = buf + sizeof(kMagicLine) - 1;
     if (strncmp(p, "saved=", 6) != 0) return false;
@@ -25093,6 +25463,7 @@ SpicyBuiltLine BuildSpicySyllableLine(const SharedJson::Json& syllables, double 
             LyricsWord word;
             word.charStart = charStart;
             word.startMs = startMs;
+            word.endMs = (endMs > startMs) ? endMs : -1;
             built.line.words.push_back(word);
             prevStart = startMs;
         }
@@ -31829,6 +32200,7 @@ bool CollapsedLyricsActive(const SharedState& state, const Settings& settings) {
 //    are followed closely by the next one;
 //  - the wipe is done once that pace says the line has been sung, so a pause or
 //    an instrumental after a line no longer drags it out.
+// ==KaraokeTimingCore begin==
 namespace KaraokeTiming {
 
 struct Unit {
@@ -31863,9 +32235,13 @@ inline bool IsVowel(wchar_t c) {
         default:
             break;
     }
-    // Latin-1 accented vowels (à-æ, è-ï, ò-ö, ù-ý, ÿ).
+    // Latin-1 accented vowels (à-æ, è-ï, ò-ö, ù-ý, ÿ) and Vietnamese precomposed vowels
+    // (ă, ĩ, ũ, ơ, ư, and tone-marked Latin Extended Additional forms).
     return (c >= 0xE0 && c <= 0xE6) || (c >= 0xE8 && c <= 0xEF) || (c >= 0xF2 && c <= 0xF6) ||
-           (c >= 0xF9 && c <= 0xFD) || c == 0xFF;
+           (c >= 0xF9 && c <= 0xFD) || c == 0xFF ||
+           (c >= 0x0102 && c <= 0x0103) || (c >= 0x0128 && c <= 0x0129) ||
+           (c >= 0x0168 && c <= 0x0169) || (c >= 0x01A0 && c <= 0x01A1) ||
+           (c >= 0x01AF && c <= 0x01B0) || (c >= 0x1EA0 && c <= 0x1EF9);
 }
 
 // Splits one word [begin, end) into syllables and appends them.
@@ -32031,12 +32407,19 @@ inline double LitChars(const LyricsLine& line, int64_t nextMs, double paceSec, i
             : static_cast<uint32_t>(text.size()));
         uint32_t letterEnd = wordEnd;
         while (letterEnd > begin && !IsWordChar(text[letterEnd - 1])) --letterEnd;  // trailing space / punctuation
-        int64_t until = k + 1 < words.size() ? words[k + 1].startMs
-                        : line.endMs > words[k].startMs ? line.endMs
-                        : std::min<int64_t>(nextMs > words[k].startMs ? nextMs : INT64_MAX, words[k].startMs + 1200);
-        // A pause between two words must not stretch the first one out.
-        const int64_t longest = 300 + static_cast<int64_t>(SyllablesIn(text, begin, letterEnd) * 550.0f);
-        until = std::min(until, words[k].startMs + longest);
+        int64_t until = -1;
+        if (words[k].endMs > words[k].startMs) {
+            until = (k + 1 < words.size() && words[k + 1].startMs > words[k].startMs)
+                        ? std::min(words[k].endMs, words[k + 1].startMs)
+                        : words[k].endMs;
+        } else {
+            until = k + 1 < words.size() ? words[k + 1].startMs
+                    : line.endMs > words[k].startMs ? line.endMs
+                    : std::min<int64_t>(nextMs > words[k].startMs ? nextMs : INT64_MAX, words[k].startMs + 1200);
+            // A pause between two words must not stretch the first one out.
+            const int64_t longest = 300 + static_cast<int64_t>(SyllablesIn(text, begin, letterEnd) * 550.0f);
+            until = std::min(until, words[k].startMs + longest);
+        }
         const int64_t span = until - words[k].startMs;
         const double f = span > 0 ? std::clamp((posMs - words[k].startMs) / static_cast<double>(span), 0.0, 1.0) : 1.0;
         if (f >= 1.0) return k + 1 < words.size() ? wordEnd : static_cast<double>(text.size());
@@ -32048,6 +32431,7 @@ inline double LitChars(const LyricsLine& line, int64_t nextMs, double paceSec, i
     }
     return LitCharsEstimate(text, startMs, nextMs, paceSec, posMs);
 }
+// ==KaraokeTimingCore end==
 
 // x offset (layout coordinates) of the wipe edge for `litChars` in a single-line,
 // leading-aligned layout of the same text.
@@ -36901,10 +37285,7 @@ class Renderer {
         }
 
         if (state.lyrics.synced) {
-            double currentPositionSec = state.media.positionTicks / 10000000.0;
-            if (state.media.playing && state.media.lastUpdatedTicks > 0) {
-                currentPositionSec += (GetTickCount64() - state.media.lastUpdatedTicks) / 1000.0;
-            }
+            double currentPositionSec = CurrentMediaPositionSec(state.media);
 
             // The reported position lags what you hear by a bit; nudge it forward.
             // Raise this if lyrics feel late, lower it if they feel early.
@@ -38443,11 +38824,8 @@ class Renderer {
 
                 // Timeline (Scrubber)
                 const float scrubberY = rect.top + MediaLayout::kScrubberY;
-                double currentPosition = state.media.positionTicks / 10000000.0;
+                double currentPosition = CurrentMediaPositionSec(state.media);
                 double duration = state.media.endTicks / 10000000.0;
-                if (state.media.playing && state.media.lastUpdatedTicks > 0) {
-                    currentPosition += (GetTickCount64() - state.media.lastUpdatedTicks) / 1000.0;
-                }
                 currentPosition = std::max(0.0, std::min(currentPosition, duration));
 
                 const bool isDraggingThisBar = g_scrubbing.load(std::memory_order_relaxed);
@@ -39000,10 +39378,7 @@ class Renderer {
             EnsureImmersiveFormat(settings);
 
             // Same position math as the Lyrics tab, including the sync offset.
-            double posSec = state.media.positionTicks / 10000000.0;
-            if (state.media.playing && state.media.lastUpdatedTicks > 0) {
-                posSec += (GetTickCount64() - state.media.lastUpdatedTicks) / 1000.0;
-            }
+            double posSec = CurrentMediaPositionSec(state.media);
             if (state.media.playing) {
                 posSec += LyricsLookaheadSec();
             }
@@ -39290,14 +39665,11 @@ class Renderer {
             }
         } else {
             // Same position math as the Lyrics tab, including the lookahead nudge.
-            double posSec = state.media.positionTicks / 10000000.0;
-            if (state.media.playing && state.media.lastUpdatedTicks > 0) {
-                posSec += (GetTickCount64() - state.media.lastUpdatedTicks) / 1000.0;
-            }
+            double posSec = CurrentMediaPositionSec(state.media);
             if (state.media.playing) {
                 posSec += LyricsLookaheadSec();
-                            }
-                            const int64_t posMs = std::max<int64_t>(0, static_cast<int64_t>(posSec * 1000.0));
+            }
+            const int64_t posMs = std::max<int64_t>(0, static_cast<int64_t>(posSec * 1000.0));
 
             int lo = 0;
             int hi = static_cast<int>(lines.size());
@@ -39467,14 +39839,11 @@ class Renderer {
         int64_t posMs = 0;
         if (lyricsUsable) {
             // Same position math as the Lyrics tab, including the lookahead nudge.
-            double posSec = state.media.positionTicks / 10000000.0;
-            if (state.media.playing && state.media.lastUpdatedTicks > 0) {
-                posSec += (GetTickCount64() - state.media.lastUpdatedTicks) / 1000.0;
-            }
+            double posSec = CurrentMediaPositionSec(state.media);
             if (state.media.playing) {
                 posSec += LyricsLookaheadSec();
-                            }
-                            posMs = std::max<int64_t>(0, static_cast<int64_t>(posSec * 1000.0));
+            }
+            posMs = std::max<int64_t>(0, static_cast<int64_t>(posSec * 1000.0));
 
             // Binary search for the last line whose timestamp has passed.
             int lo = 0;
@@ -46369,9 +46738,15 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     if (endTicks > 0) {
                         const int64_t targetTicks = static_cast<int64_t>(finalFraction * endTicks);
                         SeekMediaToTicks(targetTicks);
-                        std::lock_guard lock(g_stateMutex);
-                        g_state.media.positionTicks = targetTicks;
-                        g_state.media.lastUpdatedTicks = GetTickCount64();
+                        {
+                            std::lock_guard lock(g_stateMutex);
+                            g_state.media.positionTicks = targetTicks;
+                            g_state.media.lastUpdatedTicks = static_cast<int64_t>(GetTickCount64());
+                            g_state.media.slewTargetTicks = 0;
+                            g_state.media.slewDurationMs = 0;
+                            g_state.media.scrubSeq++;
+                        }
+                        if (g_mediaRefreshEvent) SetEvent(g_mediaRefreshEvent);
                     }
                     g_layoutDirty = true;
                     return 0;
