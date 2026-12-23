@@ -3878,8 +3878,13 @@ bool TestDropZonePasteFilter() {
         CHECK(!filter.IsConsumingV());
         CHECK(filter.Process(makeEv(true, kVkV)) == LocalSendCore::PasteKeyAction::TriggerAndSwallow);
         CHECK(filter.IsConsumingV());
-        // Held auto-repeat must NOT trigger a second paste.
+        // Held auto-repeat must NOT trigger a second paste (even after DropZone closes).
         CHECK(filter.Process(makeEv(true, kVkV)) == LocalSendCore::PasteKeyAction::SwallowOnly);
+        CHECK(filter.IsConsumingV());
+        auto postTransitionRepeat = makeEv(true, kVkV);
+        postTransitionRepeat.dropZoneActive = false;
+        postTransitionRepeat.dropZoneHovered = false;
+        CHECK(filter.Process(postTransitionRepeat) == LocalSendCore::PasteKeyAction::SwallowOnly);
         CHECK(filter.IsConsumingV());
         // Even if DropZone already transitioned to DevicePicker, paired V key-up is swallowed.
         auto vUp = makeEv(false, kVkV);

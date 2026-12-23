@@ -7038,6 +7038,9 @@ class DropZonePasteFilter {
             return PasteKeyAction::PassThrough;
         }
 
+        if (ev.vkCode == kVkV && vConsumed_) {
+            return PasteKeyAction::SwallowOnly;
+        }
         if (!ev.dropZoneActive) {
             vConsumed_ = false;
             return PasteKeyAction::PassThrough;
@@ -7045,14 +7048,10 @@ class DropZonePasteFilter {
         if (ev.isSysKey) {
             return PasteKeyAction::PassThrough;
         }
-        if (ev.vkCode == kVkV) {
-            if (vConsumed_) {
-                return PasteKeyAction::SwallowOnly;
-            }
-            if (ev.dropZoneHovered && ev.ctrlDown && !ev.altDown && !ev.shiftDown && !ev.winDown) {
-                vConsumed_ = true;
-                return PasteKeyAction::TriggerAndSwallow;
-            }
+        if (ev.vkCode == kVkV &&
+            ev.dropZoneHovered && ev.ctrlDown && !ev.altDown && !ev.shiftDown && !ev.winDown) {
+            vConsumed_ = true;
+            return PasteKeyAction::TriggerAndSwallow;
         }
         return PasteKeyAction::PassThrough;
     }
@@ -43884,7 +43883,11 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                          ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
             ev.dropZoneActive = dropActive;
             ev.dropZoneHovered = g_localSendDropZoneHovered.load(std::memory_order_acquire);
+            const bool wasConsuming = g_localSendPasteFilter.IsConsumingV();
             const auto action = g_localSendPasteFilter.Process(ev);
+            if (wasConsuming && !g_localSendPasteFilter.IsConsumingV() && !dropActive) {
+                NotifyKeyboardThreadSettingChanged();
+            }
             if (action == LocalSendCore::PasteKeyAction::TriggerAndSwallow) {
                 if (HWND hwnd = g_hwnd) {
                     PostMessageW(hwnd, WM_APP_LOCALSEND_PASTE, 0, 0);
@@ -43933,7 +43936,7 @@ DWORD WINAPI KeyboardThreadProc(void*) {
         const bool capsWanted = CapsLockHookWanted();
         g_capsLockHookActive.store(capsWanted, std::memory_order_relaxed);
         const bool pasteWanted = g_localSendDropZoneActive.load(std::memory_order_acquire);
-        const bool hookWanted = capsWanted || pasteWanted;
+        const bool hookWanted = capsWanted || pasteWanted || g_localSendPasteFilter.IsConsumingV();
         if (hookWanted && !g_keyboardHook) {
             g_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, nullptr, 0);
             if (!g_keyboardHook) {
