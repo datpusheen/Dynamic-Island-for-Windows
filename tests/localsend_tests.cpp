@@ -3821,6 +3821,118 @@ bool TestSchannelClientPresentsClientCertForMtls() {
     return ok;
 }
 
+bool TestSelectClipboardPastePayload() {
+    // 1. Files take priority over text when both are present.
+    {
+        const auto sel = LocalSendCore::SelectClipboardPastePayload(
+            {L"C:\\temp\\a.txt", L"", L"C:\\temp\\dir"},
+            L"hello world");
+        CHECK(sel.kind == LocalSendCore::ClipboardPasteKind::Paths);
+        CHECK(sel.paths.size() == 2);
+        CHECK(sel.paths[0] == L"C:\\temp\\a.txt");
+        CHECK(sel.paths[1] == L"C:\\temp\\dir");
+        CHECK(sel.trimmedText.empty());
+    }
+    // 2. All-empty path entries fall back to trimmed plain text.
+    {
+        const auto sel = LocalSendCore::SelectClipboardPastePayload(
+            {L""},
+            L"  \t hello world \r\n ");
+        CHECK(sel.kind == LocalSendCore::ClipboardPasteKind::Text);
+        CHECK(sel.paths.empty());
+        CHECK(sel.trimmedText == L"hello world");
+    }
+    // 3. Empty paths + whitespace-only / empty text -> None.
+    {
+        const auto sel1 = LocalSendCore::SelectClipboardPastePayload({}, L"   \r\n\t ");
+        CHECK(sel1.kind == LocalSendCore::ClipboardPasteKind::None);
+        const auto sel2 = LocalSendCore::SelectClipboardPastePayload({}, L"");
+        CHECK(sel2.kind == LocalSendCore::ClipboardPasteKind::None);
+    }
+    return true;
+}
+
+bool TestDropZonePasteFilter() {
+    constexpr uint32_t kVkV = 0x56;
+    constexpr uint32_t kVkC = 0x43;
+    constexpr uint32_t kVkControl = 0x11;
+    constexpr uint32_t kVkLControl = 0xA2;
+
+    auto makeEv = [&](bool down, uint32_t vk) {
+        LocalSendCore::PasteKeyEvent ev;
+        ev.isKeyDown = down;
+        ev.isSysKey = false;
+        ev.vkCode = vk;
+        ev.ctrlDown = true;
+        ev.altDown = false;
+        ev.shiftDown = false;
+        ev.winDown = false;
+        ev.dropZoneActive = true;
+        ev.dropZoneHovered = true;
+        return ev;
+    };
+
+    // 1. Qualifying Ctrl+V -> TriggerAndSwallow, repeat -> SwallowOnly, V key-up -> SwallowOnly.
+    {
+        LocalSendCore::DropZonePasteFilter filter;
+        CHECK(!filter.IsConsumingV());
+        CHECK(filter.Process(makeEv(true, kVkV)) == LocalSendCore::PasteKeyAction::TriggerAndSwallow);
+        CHECK(filter.IsConsumingV());
+        // Held auto-repeat must NOT trigger a second paste.
+        CHECK(filter.Process(makeEv(true, kVkV)) == LocalSendCore::PasteKeyAction::SwallowOnly);
+        CHECK(filter.IsConsumingV());
+        // Even if DropZone already transitioned to DevicePicker, paired V key-up is swallowed.
+        auto vUp = makeEv(false, kVkV);
+        vUp.dropZoneActive = false;
+        vUp.dropZoneHovered = false;
+        CHECK(filter.Process(vUp) == LocalSendCore::PasteKeyAction::SwallowOnly);
+        CHECK(!filter.IsConsumingV());
+        // Next V key-up is passed through cleanly.
+        CHECK(filter.Process(makeEv(false, kVkV)) == LocalSendCore::PasteKeyAction::PassThrough);
+    }
+
+    // 2. Ctrl key-up resets state without ever being swallowed.
+    {
+        LocalSendCore::DropZonePasteFilter filter;
+        CHECK(filter.Process(makeEv(true, kVkV)) == LocalSendCore::PasteKeyAction::TriggerAndSwallow);
+        CHECK(filter.IsConsumingV());
+        CHECK(filter.Process(makeEv(false, kVkLControl)) == LocalSendCore::PasteKeyAction::PassThrough);
+        CHECK(!filter.IsConsumingV());
+        CHECK(filter.Process(makeEv(false, kVkControl)) == LocalSendCore::PasteKeyAction::PassThrough);
+    }
+
+    // 3. Reject non-qualifying modifiers, WM_SYSKEYDOWN, other keys, unhovered, and inactive.
+    {
+        LocalSendCore::DropZonePasteFilter filter;
+        auto shift = makeEv(true, kVkV); shift.shiftDown = true;
+        auto alt = makeEv(true, kVkV); alt.altDown = true;
+        auto win = makeEv(true, kVkV); win.winDown = true;
+        auto noCtrl = makeEv(true, kVkV); noCtrl.ctrlDown = false;
+        auto sys = makeEv(true, kVkV); sys.isSysKey = true;
+        auto unhovered = makeEv(true, kVkV); unhovered.dropZoneHovered = false;
+        auto inactive = makeEv(true, kVkV); inactive.dropZoneActive = false;
+        CHECK(filter.Process(shift) == LocalSendCore::PasteKeyAction::PassThrough);
+        CHECK(filter.Process(alt) == LocalSendCore::PasteKeyAction::PassThrough);
+        CHECK(filter.Process(win) == LocalSendCore::PasteKeyAction::PassThrough);
+        CHECK(filter.Process(noCtrl) == LocalSendCore::PasteKeyAction::PassThrough);
+        CHECK(filter.Process(sys) == LocalSendCore::PasteKeyAction::PassThrough);
+        CHECK(filter.Process(unhovered) == LocalSendCore::PasteKeyAction::PassThrough);
+        CHECK(filter.Process(inactive) == LocalSendCore::PasteKeyAction::PassThrough);
+        CHECK(filter.Process(makeEv(true, kVkC)) == LocalSendCore::PasteKeyAction::PassThrough);
+        CHECK(!filter.IsConsumingV());
+    }
+
+    // 4. Reset clears active consumption state.
+    {
+        LocalSendCore::DropZonePasteFilter filter;
+        CHECK(filter.Process(makeEv(true, kVkV)) == LocalSendCore::PasteKeyAction::TriggerAndSwallow);
+        filter.Reset();
+        CHECK(!filter.IsConsumingV());
+        CHECK(filter.Process(makeEv(false, kVkV)) == LocalSendCore::PasteKeyAction::PassThrough);
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -3852,6 +3964,8 @@ int main() {
     RunTest("SchannelClientLoopbackAndPinning", TestSchannelClientLoopbackAndPinning);
     RunTest("SchannelClientHandlesServerCertificateRequest", TestSchannelClientHandlesServerCertificateRequest);
     RunTest("SchannelClientPresentsClientCertForMtls", TestSchannelClientPresentsClientCertForMtls);
+    RunTest("SelectClipboardPastePayload", TestSelectClipboardPastePayload);
+    RunTest("DropZonePasteFilter", TestDropZonePasteFilter);
 
     std::cout << g_passed << "/" << (g_passed + g_failed) << " passed\n";
     return g_failed == 0 ? 0 : 1;

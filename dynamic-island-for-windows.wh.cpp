@@ -6996,6 +6996,115 @@ class SendClient {
     std::thread worker_;
 };
 
+enum class PasteKeyAction {
+    PassThrough,
+    TriggerAndSwallow,
+    SwallowOnly,
+};
+
+struct PasteKeyEvent {
+    bool isKeyDown = false;
+    bool isSysKey = false;
+    uint32_t vkCode = 0;
+    bool ctrlDown = false;
+    bool altDown = false;
+    bool shiftDown = false;
+    bool winDown = false;
+    bool dropZoneActive = false;
+    bool dropZoneHovered = false;
+};
+
+class DropZonePasteFilter {
+   public:
+    PasteKeyAction Process(const PasteKeyEvent& ev) {
+        constexpr uint32_t kVkV = 0x56;
+        constexpr uint32_t kVkControl = 0x11;
+        constexpr uint32_t kVkLControl = 0xA2;
+        constexpr uint32_t kVkRControl = 0xA3;
+
+        if (!ev.isKeyDown) {
+            if (ev.vkCode == kVkV && vConsumed_) {
+                vConsumed_ = false;
+                return PasteKeyAction::SwallowOnly;
+            }
+            if ((ev.vkCode == kVkControl || ev.vkCode == kVkLControl || ev.vkCode == kVkRControl) &&
+                vConsumed_) {
+                vConsumed_ = false;
+                return PasteKeyAction::PassThrough;
+            }
+            if (!ev.dropZoneActive) {
+                vConsumed_ = false;
+            }
+            return PasteKeyAction::PassThrough;
+        }
+
+        if (!ev.dropZoneActive) {
+            vConsumed_ = false;
+            return PasteKeyAction::PassThrough;
+        }
+        if (ev.isSysKey) {
+            return PasteKeyAction::PassThrough;
+        }
+        if (ev.vkCode == kVkV) {
+            if (vConsumed_) {
+                return PasteKeyAction::SwallowOnly;
+            }
+            if (ev.dropZoneHovered && ev.ctrlDown && !ev.altDown && !ev.shiftDown && !ev.winDown) {
+                vConsumed_ = true;
+                return PasteKeyAction::TriggerAndSwallow;
+            }
+        }
+        return PasteKeyAction::PassThrough;
+    }
+
+    void Reset() { vConsumed_ = false; }
+    bool IsConsumingV() const { return vConsumed_; }
+
+   private:
+    bool vConsumed_ = false;
+};
+
+enum class ClipboardPasteKind {
+    None,
+    Paths,
+    Text,
+};
+
+struct ClipboardPasteSelection {
+    ClipboardPasteKind kind = ClipboardPasteKind::None;
+    std::vector<std::wstring> paths;
+    std::wstring trimmedText;
+};
+
+inline ClipboardPasteSelection SelectClipboardPastePayload(
+    const std::vector<std::wstring>& rawPaths,
+    const std::wstring& rawText) {
+    ClipboardPasteSelection sel;
+    for (const auto& p : rawPaths) {
+        if (!p.empty()) {
+            sel.paths.push_back(p);
+        }
+    }
+    if (!sel.paths.empty()) {
+        sel.kind = ClipboardPasteKind::Paths;
+        return sel;
+    }
+    std::wstring trimmed = rawText;
+    while (!trimmed.empty() && iswspace(trimmed.back())) {
+        trimmed.pop_back();
+    }
+    size_t start = 0;
+    while (start < trimmed.size() && iswspace(trimmed[start])) {
+        ++start;
+    }
+    if (start > 0) trimmed.erase(0, start);
+    if (!trimmed.empty()) {
+        sel.kind = ClipboardPasteKind::Text;
+        sel.trimmedText = std::move(trimmed);
+    }
+    return sel;
+}
+
 } // namespace LocalSendCore
 // ==LocalSendCore end==
 
@@ -14138,6 +14247,7 @@ constexpr UINT WM_APP_NEW_EVENT = WM_APP + 0x443;
 constexpr UINT WM_APP_APPLY_HOTKEY = WM_APP + 0x447;
 constexpr UINT WM_APP_APPLY_BACKDROP = WM_APP + 0x448;
 constexpr UINT WM_APP_CLIPBOARD_READY = WM_APP + 0x44B;  // lParam: new ClipPayload* from the copy worker
+constexpr UINT WM_APP_LOCALSEND_PASTE = WM_APP + 0x44C;
 constexpr int ID_HIDE_SHOW_HOTKEY = 1;
 constexpr int ID_LOOKUP_HOTKEY = 2;
 constexpr int ID_SONGID_HOTKEY = 3;
@@ -15473,10 +15583,10 @@ struct LocalSendSnapshot {
     std::vector<LocalSendCore::PeerInfo> peers;
     int peerScroll = 0;
     std::wstring payloadSummary, textPreview, activePeerAlias, activePeerType,
-        currentFileName, pinBuffer, pinError, errorMessage;
+        currentFileName, pinBuffer, pinError, errorMessage, pasteNotice;
     int fileCount = 0, currentFileIndex = 0;
     uint64_t bytesTransferred = 0, bytesTotal = 0;
-    double speedBps = 0.0, expiresAt = 0.0;
+    double speedBps = 0.0, expiresAt = 0.0, pasteNoticeUntil = 0.0;
     bool collapsed = false;
     bool silentReceive = false;
 };
@@ -15920,6 +16030,8 @@ std::atomic<double> g_clipFlashUntil{0.0};
 std::vector<ClipRow> g_clipRows;          // the list itself, newest first (g_stateMutex)
 std::atomic<bool> g_trayDragOver{false};      // a file drag from outside is hovering the island
 std::atomic<bool> g_localSendDragOver{false}; // a drag is hovering LocalSend DropZone
+std::atomic<bool> g_localSendDropZoneActive{false};
+std::atomic<bool> g_localSendDropZoneHovered{false};
 std::atomic<bool> g_trayInternalDrag{false};  // a drag that started from the tray itself is running
 
 constexpr UINT_PTR kClipHistoryTimerId = 0x4948;  // "IH": a copy has settled, add it to the Clipboard tab
@@ -17758,6 +17870,14 @@ void ApplyHideShowHotkey();                 // forward declaration; defined afte
 void ApplyBackdropMaterial(HWND);           // forward declaration; defined after LoadSettings()
 void NotifyKeyboardThreadSettingChanged();  // forward declaration; defined with the keyboard hook
 
+inline void SetLocalSendDropZonePasteGate(bool active, bool hovered) {
+    const bool effHovered = active && hovered;
+    g_localSendDropZoneHovered.store(effHovered, std::memory_order_release);
+    if (g_localSendDropZoneActive.exchange(active, std::memory_order_acq_rel) != active) {
+        NotifyKeyboardThreadSettingChanged();
+    }
+}
+
 void ApplyLookupHotkey();  // forward declaration; defined with Quick Lookup
 void ApplySongIdHotkey();  // forward declaration; defined with song recognition
 
@@ -17810,6 +17930,7 @@ std::atomic<bool> g_localSendPinFocusOpen{false};
 bool LocalSendIsDropZoneActive();
 void LocalSendOnDropPaths(const std::vector<std::wstring>& paths);
 void LocalSendOnDropText(const std::wstring& rawText);
+void LocalSendPasteFromClipboard(HWND hwnd);
 void LocalSendRefreshPeersIfNeeded(double now);
 void BeginLocalSendPinSession(HWND hwnd);
 void EndLocalSendPinSession(HWND hwnd);
@@ -29663,6 +29784,7 @@ void ResetLocalSendSnapshotIfActive() {
 }
 
 void StopLocalSendServicesLocked() {
+    SetLocalSendDropZonePasteGate(false, false);
     // Teardown order is critical: stop SendClient, DiscoveryService, and HttpServer
     // (joining all worker threads and closing all SchannelSession instances) before
     // CertIdentity::Shutdown() deletes the key container and before WSACleanup().
@@ -30005,6 +30127,60 @@ void LocalSendOnDropText(const std::wstring& rawText) {
         L"Text message (" + LocalSendCore::detail::FormatByteCount(entry.size) + L")";
     const std::wstring preview = LocalSendCollapsePreview(trimmed, 60);
     LocalSendEnterDevicePicker({std::move(entry)}, summary, preview);
+}
+
+void LocalSendPasteFromClipboard(HWND hwnd) {
+    if (!LocalSendIsDropZoneActive()) {
+        return;
+    }
+
+    auto setDropZoneNotice = [](const std::wstring& msg) {
+        bool updated = false;
+        {
+            std::lock_guard lock(g_stateMutex);
+            if (g_state.localSend.phase == LocalSendPhase::DropZone) {
+                g_state.localSend.pasteNotice = msg;
+                g_state.localSend.pasteNoticeUntil = NowSeconds() + 2.5;
+                updated = true;
+            }
+        }
+        if (updated) {
+            g_layoutDirty = true;
+            TriggerNudge();
+        }
+    };
+
+    if (!OpenClipboardRetry(hwnd)) {
+        setDropZoneNotice(L"Clipboard busy - try again");
+        return;
+    }
+
+    std::vector<std::wstring> rawPaths;
+    if (HANDLE data = GetClipboardData(CF_HDROP)) {
+        HDROP drop = reinterpret_cast<HDROP>(data);
+        const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < count; ++i) {
+            const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+            if (len == 0) continue;
+            std::wstring path(len, L'\0');
+            DragQueryFileW(drop, i, path.data(), len + 1);
+            rawPaths.push_back(std::move(path));
+        }
+    }
+    std::wstring rawText;
+    if (rawPaths.empty()) {
+        rawText = ReadOpenClipboardText();
+    }
+    CloseClipboard();
+
+    const auto sel = LocalSendCore::SelectClipboardPastePayload(rawPaths, rawText);
+    if (sel.kind == LocalSendCore::ClipboardPasteKind::Paths) {
+        LocalSendOnDropPaths(sel.paths);
+    } else if (sel.kind == LocalSendCore::ClipboardPasteKind::Text) {
+        LocalSendOnDropText(sel.trimmedText);
+    } else {
+        setDropZoneNotice(L"Clipboard has no files or text");
+    }
 }
 
 void LocalSendRefreshPeersIfNeeded(double now) {
@@ -35352,28 +35528,38 @@ class Renderer {
                 }
                 if (mutedBrush_) {
                     mutedBrush_->SetOpacity(0.80f);
-                    DrawLine(L"Drop files, folders, or text", smallTextFormat_.Get(), tx, tw, cy + 1.0f, mutedBrush_.Get());
+                    DrawLine(L"Drop files/text or press Ctrl+V", smallTextFormat_.Get(), tx, tw, cy + 1.0f, mutedBrush_.Get());
                 }
 
-                const size_t count = ls.peers.size();
-                if (count == 0) {
-                    const float pulse = 0.45f + 0.55f * static_cast<float>(0.5 + 0.5 * std::sin(now * 4.2));
-                    if (ID2D1SolidColorBrush* dot = AcquireBrush(LocalSendBrandColor(pulse))) {
+                if (!ls.pasteNotice.empty() && now < ls.pasteNoticeUntil) {
+                    const D2D1_COLOR_F amber = D2D1::ColorF(0.96f, 0.62f, 0.04f, 0.95f);
+                    if (ID2D1SolidColorBrush* dot = AcquireBrush(amber)) {
                         target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx + 3.5f, cy + 18.0f), 3.0f, 3.0f), dot);
                     }
-                    if (mutedBrush_) {
-                        mutedBrush_->SetOpacity(0.75f);
-                        DrawLine(L"Scanning network...", smallTextFormat_.Get(), tx + 11.0f, tw - 11.0f, cy + 18.0f, mutedBrush_.Get());
+                    if (ID2D1SolidColorBrush* noticeBrush = AcquireBrush(amber)) {
+                        DrawLine(ls.pasteNotice, smallTextFormat_.Get(), tx + 11.0f, tw - 11.0f, cy + 18.0f, noticeBrush);
                     }
                 } else {
-                    if (ID2D1SolidColorBrush* dot = AcquireBrush(LocalSendBrandColor(0.95f))) {
-                        target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx + 3.5f, cy + 18.0f), 3.0f, 3.0f), dot);
-                    }
-                    const std::wstring status = (count == 1)
-                        ? std::wstring(L"1 device nearby")
-                        : (std::to_wstring(count) + L" devices nearby");
-                    if (ID2D1SolidColorBrush* statusBrush = AcquireBrush(LocalSendBrandColor(0.94f))) {
-                        DrawLine(status, smallTextFormat_.Get(), tx + 11.0f, tw - 11.0f, cy + 18.0f, statusBrush);
+                    const size_t count = ls.peers.size();
+                    if (count == 0) {
+                        const float pulse = 0.45f + 0.55f * static_cast<float>(0.5 + 0.5 * std::sin(now * 4.2));
+                        if (ID2D1SolidColorBrush* dot = AcquireBrush(LocalSendBrandColor(pulse))) {
+                            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx + 3.5f, cy + 18.0f), 3.0f, 3.0f), dot);
+                        }
+                        if (mutedBrush_) {
+                            mutedBrush_->SetOpacity(0.75f);
+                            DrawLine(L"Scanning network...", smallTextFormat_.Get(), tx + 11.0f, tw - 11.0f, cy + 18.0f, mutedBrush_.Get());
+                        }
+                    } else {
+                        if (ID2D1SolidColorBrush* dot = AcquireBrush(LocalSendBrandColor(0.95f))) {
+                            target_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx + 3.5f, cy + 18.0f), 3.0f, 3.0f), dot);
+                        }
+                        const std::wstring status = (count == 1)
+                            ? std::wstring(L"1 device nearby")
+                            : (std::to_wstring(count) + L" devices nearby");
+                        if (ID2D1SolidColorBrush* statusBrush = AcquireBrush(LocalSendBrandColor(0.94f))) {
+                            DrawLine(status, smallTextFormat_.Get(), tx + 11.0f, tw - 11.0f, cy + 18.0f, statusBrush);
+                        }
                     }
                 }
                 break;
@@ -43676,10 +43862,40 @@ static void PublishLockToggles() {
         if ((previous ^ state) & 2) PostMessageW(hwnd, WM_APP_CAPSLOCK, VK_NUMLOCK, state);
     }
 }
+static LocalSendCore::DropZonePasteFilter g_localSendPasteFilter;  // keyboard thread only
+static std::atomic<bool> g_capsLockHookActive{false};
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
-        if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
-            auto* kbd = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
+        auto* kbd = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
+        const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+        const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+        const bool dropActive = g_localSendDropZoneActive.load(std::memory_order_acquire);
+        if ((isDown || isUp) &&
+            (dropActive || g_localSendPasteFilter.IsConsumingV()) &&
+            (kbd->flags & LLKHF_INJECTED) == 0) {
+            LocalSendCore::PasteKeyEvent ev;
+            ev.isKeyDown = isDown;
+            ev.isSysKey = (wParam == WM_SYSKEYDOWN || wParam == WM_SYSKEYUP);
+            ev.vkCode = kbd->vkCode;
+            ev.ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            ev.altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            ev.shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+            ev.winDown = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                         ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+            ev.dropZoneActive = dropActive;
+            ev.dropZoneHovered = g_localSendDropZoneHovered.load(std::memory_order_acquire);
+            const auto action = g_localSendPasteFilter.Process(ev);
+            if (action == LocalSendCore::PasteKeyAction::TriggerAndSwallow) {
+                if (HWND hwnd = g_hwnd) {
+                    PostMessageW(hwnd, WM_APP_LOCALSEND_PASTE, 0, 0);
+                }
+                return 1;
+            }
+            if (action == LocalSendCore::PasteKeyAction::SwallowOnly) {
+                return 1;
+            }
+        }
+        if (isUp && g_capsLockHookActive.load(std::memory_order_relaxed)) {
             if (kbd->vkCode == VK_CAPITAL || kbd->vkCode == VK_NUMLOCK) {
                 PublishLockToggles();
             }
@@ -43714,17 +43930,24 @@ DWORD WINAPI KeyboardThreadProc(void*) {
     lastLockToggles = ReadLockToggles();
     bool quit = false;
     while (!quit && WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
-        const bool wanted = CapsLockHookWanted();
-        if (wanted && !g_keyboardHook) {
+        const bool capsWanted = CapsLockHookWanted();
+        g_capsLockHookActive.store(capsWanted, std::memory_order_relaxed);
+        const bool pasteWanted = g_localSendDropZoneActive.load(std::memory_order_acquire);
+        const bool hookWanted = capsWanted || pasteWanted;
+        if (hookWanted && !g_keyboardHook) {
             g_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, nullptr, 0);
             if (!g_keyboardHook) {
                 static bool logged = false;
                 if (!logged) Wh_Log(L"Lock key hook unavailable (%lu)", GetLastError());
                 logged = true;
             }
-        } else if (!wanted && g_keyboardHook) {
+        } else if (!hookWanted && g_keyboardHook) {
             UnhookWindowsHookEx(g_keyboardHook);
             g_keyboardHook = nullptr;
+            g_localSendPasteFilter.Reset();
+        }
+        if (!pasteWanted && !g_localSendPasteFilter.IsConsumingV()) {
+            g_localSendPasteFilter.Reset();
         }
 
         // A low-level hook is delivered through the installing thread's message
@@ -43743,15 +43966,17 @@ DWORD WINAPI KeyboardThreadProc(void*) {
         }
 
         // Check only the two lock toggles if an app swallowed a hook callback.
-        if (wanted) PublishLockToggles();
+        if (capsWanted) PublishLockToggles();
         else lastLockToggles = -1;
-        MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, wanted ? 500 : 1000, QS_ALLINPUT);
+        MsgWaitForMultipleObjects(1, &g_stopEvent, FALSE, capsWanted ? 500 : 1000, QS_ALLINPUT);
     }
 
     if (g_keyboardHook) {
         UnhookWindowsHookEx(g_keyboardHook);
         g_keyboardHook = nullptr;
     }
+    g_capsLockHookActive.store(false, std::memory_order_relaxed);
+    g_localSendPasteFilter.Reset();
     return 0;
 }
 
@@ -45582,6 +45807,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
+        case WM_APP_LOCALSEND_PASTE:
+            if (LocalSendIsDropZoneActive()) {
+                LocalSendPasteFromClipboard(hwnd);
+            }
+            return 0;
+
         case WM_DEVICECHANGE: {
             // DBT_DEVICEARRIVAL = 0x8000, DBT_DEVICEREMOVECOMPLETE = 0x8004
             if (wParam == 0x8000 || wParam == 0x8004) {
@@ -46906,6 +47137,7 @@ DWORD WINAPI RenderThreadProc(void*) {
                 // Just hid: drop to zero-CPU parking immediately, no
                 // lingering render/animation work this frame.
                 RouteDashboardWheel(false);
+                SetLocalSendDropZonePasteGate(false, false);
                 ShowWindow(hwnd, SW_HIDE);
                 DwmBackdrop::HideAll();
                 g_forceFullPaint = true;
@@ -47029,6 +47261,7 @@ DWORD WINAPI RenderThreadProc(void*) {
 
         bool timerJustCompleted = false;
         SharedState snapshot;
+        bool localSendNoticeExpired = false;
         {
             std::lock_guard lock(g_stateMutex);
             snapshot = g_state;
@@ -47091,6 +47324,13 @@ DWORD WINAPI RenderThreadProc(void*) {
             }
             if (g_state.localSend.phase != LocalSendPhase::DropZone) {
                 g_localSendDragOver = false;
+            }
+            if (g_state.localSend.pasteNoticeUntil > 0.0 && now >= g_state.localSend.pasteNoticeUntil) {
+                g_state.localSend.pasteNotice.clear();
+                g_state.localSend.pasteNoticeUntil = 0.0;
+                snapshot.localSend.pasteNotice.clear();
+                snapshot.localSend.pasteNoticeUntil = 0.0;
+                localSendNoticeExpired = true;
             }
         }
         LocalSendRefreshPeersIfNeeded(now);
@@ -47174,7 +47414,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             hover = true;
         }
 
-        bool needsRender = false;
+        bool needsRender = localSendNoticeExpired;
 
         if (!hover && g_clickExpanded.load()) {
             g_clickExpanded = false;
@@ -47549,7 +47789,15 @@ DWORD WINAPI RenderThreadProc(void*) {
             pickingTab = (frameSettings->fileTrayModule && tab == FileTrayTabIndex(*frameSettings)) ||
                          (frameSettings->clipboardTab && tab == ClipboardTabIndex(*frameSettings));
         }
-        const bool ctrlHoverCT = hover && ctrlHeld && !pickingTab && !g_lookupUi.open && !g_localSendPinFocusOpen.load();
+        const bool localSendDropZoneVisible =
+            frameSettings->localSendModule &&
+            primary.kind == IslandKind::LocalSend &&
+            snapshot.localSend.phase == LocalSendPhase::DropZone &&
+            !fullscreenSuppressed && !g_manuallyHidden.load() && !isHidden && !stripActive;
+        const bool ctrlHoverCT =
+            hover && ctrlHeld && !pickingTab && !g_lookupUi.open &&
+            !g_localSendPinFocusOpen.load() && !localSendDropZoneVisible;
+        SetLocalSendDropZonePasteGate(localSendDropZoneVisible, hover && !ctrlHoverCT);
 
         SetClickThrough(hwnd, (primary.kind == IslandKind::Idle && !draggingOrHover && !pinned) ||
                                   stripActive || ctrlHoverCT);
@@ -47968,6 +48216,7 @@ DWORD WINAPI RenderThreadProc(void*) {
             wasAutoHiddenParked = true;
             g_autoHiddenParked = true;
             RouteDashboardWheel(false);
+            SetLocalSendDropZonePasteGate(false, false);
             ShowWindow(hwnd, SW_HIDE);
             DwmBackdrop::HideAll();
             g_forceFullPaint = true;
@@ -48070,6 +48319,7 @@ DWORD WINAPI RenderThreadProc(void*) {
     }
 
     // Balances whichever state the loop exited in; a no-op if already released.
+    SetLocalSendDropZonePasteGate(false, false);
     setHighResTimer(false);
 
     if (dashboardWorker.joinable()) dashboardWorker.join();
