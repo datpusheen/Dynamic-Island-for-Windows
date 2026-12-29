@@ -217,7 +217,7 @@ We love community contributions! To ensure high-quality updates, please follow t
       - bar: Bar (thick bar with a line thumb)
   - SpectrumStyle: bars
     $name: Audio spectrum style
-    $description: Look of the live audio visualizer next to the album art (collapsed pill and expanded player). Pulse Orb, Plasma Thread and Peak Matrix use a real frequency analysis of the system audio, and each plays its own animation when the track changes.
+    $description: Look of the live audio visualizer next to the album art (collapsed pill, expanded player and Lyrics tab). Classic Bars, Pulse Orb and Plasma Thread use a real frequency analysis of the system audio; Classic Bars features fluid 6-bar spring motion with an artwork color gradient.
     $options:
       - bars: Classic Bars
       - led: Peak Matrix
@@ -14919,12 +14919,512 @@ struct Settings {
 
 };
 
+// ==WaveformCore begin==
+// Pure, dependency-free clone of Apple iOS 18.2 MediaControls.framework
+// (MRUAudioAnalyzer + MRUWaveformData + MRUWaveformView + MRUWaveformViewController)
+// using calibrated 6-band octave edges, nonlinear gain/exponents, 3-tap transient
+// punch, symmetric under-damped spring physics, and dynamic capsule width expansion.
+// Extracted and unit-tested standalone by tests/run_waveform_core_tests.ps1.
+namespace WaveformCore {
+
+constexpr int kBarCount = 6;
+constexpr int kFftSize = 2048;
+constexpr int kFftHalf = kFftSize / 2;
+constexpr int kFftLog2 = 11;  // 1 << 11 == 2048
+constexpr int kFftHop = 1024; // 50% overlap (~46.875 Hz @ 48 kHz, matches Apple max 48 Hz)
+
+constexpr float kBandEdges[kBarCount + 1] = {20.0f, 81.0f, 170.0f, 527.0f, 1500.0f, 4500.0f, 10000.0f};
+constexpr float kWindowCal[kBarCount] = {1.828f, 1.765f, 1.324f, 1.351f, 1.369f, 1.424f};
+constexpr float kBandGain[kBarCount] = {0.706f, 0.706f, 0.433f, 0.433f, 0.339f, 0.300f};
+constexpr float kBandExp[kBarCount] = {1.15f, 0.85f, 0.75f, 0.85f, 0.70f, 0.75f};
+constexpr float kPunch[kBarCount] = {3.45f, 2.07f, 3.45f, 11.5f, 1.38f, 1.38f};
+constexpr float kRefKernel[3] = {0.5f, 0.3f, 0.2f};
+constexpr float kPunchBase = 1.05f;
+constexpr float kGateLow = 0.35f;
+constexpr float kSlowTau = 0.80f;
+constexpr float kDeadbandLow = 0.01f;
+constexpr float kDeadbandHigh = 0.06f;
+
+constexpr float kSilenceRmsFloor = 0.0004f;
+constexpr float kGlobalPeakTau = 3.5f;
+constexpr float kGlobalPeakTarget = 0.45f;
+constexpr float kMaxPreGain = 3.5f;
+
+constexpr float kWidthExpansion = 0.145f;
+constexpr float kMaxAspectRatio = 1.95f;
+constexpr float kFixedStepDt = 0.002f;
+constexpr float kMinFrameDt = 0.001f;
+constexpr float kMaxFrameDt = 0.050f;
+// Apple-calibrated spring: omega_n = 27.54 rad/s (duration ~0.325s), zeta = 0.83 (~0.9% overshoot).
+constexpr float kPlayStiffness = 758.45f;
+constexpr float kPlayDamping = 45.72f;
+constexpr float kPauseStiffness = 484.0f;
+constexpr float kPauseDamping = 44.0f;
+constexpr float kPauseMixTau = 0.075f;
+constexpr float kGradientCrossfadeTau = 0.22f;
+constexpr float kHeightSettleEps = 0.003f;
+constexpr float kVelocitySettleEps = 0.010f;
+constexpr float kMixSettleEps = 0.005f;
+constexpr float kColorSettleEps = 0.002f;
+
+struct ColorRgb {
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
+};
+
+struct GradientStops {
+    std::array<ColorRgb, 3> stops = {{
+        {0.220f, 0.741f, 0.973f},  // #38bdf8
+        {0.376f, 0.647f, 0.980f},  // #60a5fa
+        {0.655f, 0.545f, 0.980f},  // #a78bfa
+    }};
+};
+
+struct BarLayout {
+    int count = kBarCount;
+    float slotWidth = 0.0f;
+    float baseWidth = 0.0f;
+    float clusterLeft = 0.0f;
+    float clusterRight = 0.0f;
+    float centerY = 0.0f;
+    float minHeight = 0.0f;
+    float maxHeight = 0.0f;
+
+    float BarCenterX(int i) const {
+        return clusterLeft + (static_cast<float>(i) + 0.5f) * slotWidth;
+    }
+
+    float BarWidthForAmp(float amp) const {
+        const float a = std::clamp(amp, 0.0f, 1.0f);
+        return std::min(slotWidth * 0.72f, baseWidth * (1.0f + kWidthExpansion * a));
+    }
+
+    float BarHeightForAmp(float amp) const {
+        const float a = std::clamp(amp, 0.0f, 1.0f);
+        return minHeight + a * (maxHeight - minHeight);
+    }
+};
+
+struct BarSpring {
+    float height = 0.0f;
+    float velocity = 0.0f;
+};
+
+inline float Clamp01(float v) {
+    return std::clamp(v, 0.0f, 1.0f);
+}
+
+inline void RgbToHslLocal(ColorRgb c, float& h, float& s, float& l) {
+    const float r = Clamp01(c.r);
+    const float g = Clamp01(c.g);
+    const float b = Clamp01(c.b);
+    const float mx = std::max({r, g, b});
+    const float mn = std::min({r, g, b});
+    const float d = mx - mn;
+    l = (mx + mn) * 0.5f;
+    if (d < 1e-5f) {
+        h = 0.0f;
+        s = 0.0f;
+        return;
+    }
+    s = l > 0.5f ? d / (2.0f - mx - mn) : d / (mx + mn);
+    if (mx == r) {
+        h = std::fmod((g - b) / d + 6.0f, 6.0f);
+    } else if (mx == g) {
+        h = (b - r) / d + 2.0f;
+    } else {
+        h = (r - g) / d + 4.0f;
+    }
+    h *= 60.0f;
+}
+
+inline ColorRgb HslToRgbLocal(float h, float s, float l) {
+    h = std::fmod(h, 360.0f);
+    if (h < 0.0f) h += 360.0f;
+    s = Clamp01(s);
+    l = Clamp01(l);
+    const float c = (1.0f - std::fabs(2.0f * l - 1.0f)) * s;
+    const float x = c * (1.0f - std::fabs(std::fmod(h / 60.0f, 2.0f) - 1.0f));
+    const float m = l - c * 0.5f;
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    if (h < 60.0f)       { r = c; g = x; }
+    else if (h < 120.0f) { r = x; g = c; }
+    else if (h < 180.0f) { g = c; b = x; }
+    else if (h < 240.0f) { g = x; b = c; }
+    else if (h < 300.0f) { r = x; b = c; }
+    else                 { r = c; b = x; }
+    return {Clamp01(r + m), Clamp01(g + m), Clamp01(b + m)};
+}
+
+inline GradientStops SynthesizeAnalogousGradient(ColorRgb base) {
+    float h = 0.0f, s = 0.0f, l = 0.0f;
+    RgbToHslLocal(base, h, s, l);
+    const float midS = s > 0.02f ? Clamp01(std::max(s, 0.45f)) : 0.0f;
+    const float midL = std::clamp(l, 0.35f, 0.78f);
+    GradientStops out;
+    out.stops[0] = HslToRgbLocal(h - 20.0f, midS > 0.0f ? Clamp01(midS * 1.06f) : 0.0f,
+                                 std::clamp(midL + 0.05f, 0.35f, 0.85f));
+    out.stops[1] = HslToRgbLocal(h, midS, midL);
+    out.stops[2] = HslToRgbLocal(h + 20.0f, midS > 0.0f ? Clamp01(midS * 1.04f) : 0.0f,
+                                 std::clamp(midL - 0.03f, 0.35f, 0.82f));
+    return out;
+}
+
+inline GradientStops ApplyPauseDim(const GradientStops& base, float pauseMix) {
+    const float m = Clamp01(pauseMix) * 0.32f;
+    GradientStops out;
+    for (int i = 0; i < 3; ++i) {
+        const float r = Clamp01(base.stops[i].r);
+        const float g = Clamp01(base.stops[i].g);
+        const float b = Clamp01(base.stops[i].b);
+        const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        const float neutral = std::clamp(lum * 0.90f, 0.38f, 0.72f);
+        out.stops[i].r = Clamp01(r + (neutral - r) * m);
+        out.stops[i].g = Clamp01(g + (neutral - g) * m);
+        out.stops[i].b = Clamp01(b + (neutral - b) * m);
+    }
+    return out;
+}
+
+inline BarLayout ComputeBarLayout(float left, float top, float right, float bottom) {
+    BarLayout layout;
+    const float rectW = std::max(0.0f, right - left);
+    const float rectH = std::max(0.0f, bottom - top);
+    const float clusterW = std::min(rectW, rectH * kMaxAspectRatio);
+    layout.count = kBarCount;
+    layout.slotWidth = clusterW / static_cast<float>(kBarCount);
+    layout.baseWidth = layout.slotWidth * 0.50f;  // Apple MRUWaveformView exact 50/50 resting dot spacing
+    layout.clusterRight = right;
+    layout.clusterLeft = right - clusterW;
+    layout.centerY = (top + bottom) * 0.5f;
+    layout.minHeight = layout.baseWidth;
+    layout.maxHeight = std::max(layout.minHeight, rectH * 0.90f);
+    return layout;
+}
+
+inline float MaxStopDelta(const GradientStops& a, const GradientStops& b) {
+    float d = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        d = std::max(d, std::fabs(a.stops[i].r - b.stops[i].r));
+        d = std::max(d, std::fabs(a.stops[i].g - b.stops[i].g));
+        d = std::max(d, std::fabs(a.stops[i].b - b.stops[i].b));
+    }
+    return d;
+}
+
+struct SpectrumEngine {
+    std::array<float, kFftSize> ring{};
+    std::array<float, kFftSize> window{};
+    std::array<float, kFftHalf> twCos{};
+    std::array<float, kFftHalf> twSin{};
+    std::array<uint16_t, kFftSize> bitRev{};
+    std::array<std::array<float, kBarCount>, 3> history{};
+    std::array<float, kBarCount> slow{};
+    std::array<float, kBarCount> output{};
+    int historyHead = 0;
+    size_t write = 0;
+    size_t sinceHop = 0;
+    float globalPeak = 0.0f;
+    bool ready = false;
+
+    void Init() {
+        if (ready) return;
+        constexpr float kTwoPi = 6.283185307179586f;
+        for (int i = 0; i < kFftSize; ++i) {
+            window[static_cast<size_t>(i)] =
+                0.5f - 0.5f * std::cos(kTwoPi * static_cast<float>(i) / static_cast<float>(kFftSize));
+            size_t r = 0;
+            for (int bit = 0; bit < kFftLog2; ++bit) {
+                if (i & (1 << bit)) {
+                    r |= static_cast<size_t>(1) << (kFftLog2 - 1 - bit);
+                }
+            }
+            bitRev[static_cast<size_t>(i)] = static_cast<uint16_t>(r);
+        }
+        for (int i = 0; i < kFftHalf; ++i) {
+            const float a = -kTwoPi * static_cast<float>(i) / static_cast<float>(kFftSize);
+            twCos[static_cast<size_t>(i)] = std::cos(a);
+            twSin[static_cast<size_t>(i)] = std::sin(a);
+        }
+        ready = true;
+    }
+
+    void Reset() {
+        ring.fill(0.0f);
+        for (auto& row : history) row.fill(0.0f);
+        slow.fill(0.0f);
+        output.fill(0.0f);
+        historyHead = 0;
+        write = 0;
+        sinceHop = 0;
+        globalPeak = 0.0f;
+    }
+
+    void Fft(float* re, float* im) const {
+        for (int i = 0; i < kFftSize; ++i) {
+            const int j = static_cast<int>(bitRev[static_cast<size_t>(i)]);
+            if (j > i) {
+                std::swap(re[i], re[j]);
+                std::swap(im[i], im[j]);
+            }
+        }
+        for (int len = 2; len <= kFftSize; len <<= 1) {
+            const int half = len >> 1;
+            const int step = kFftSize / len;
+            for (int i = 0; i < kFftSize; i += len) {
+                for (int k = 0; k < half; ++k) {
+                    const float wr = twCos[static_cast<size_t>(k * step)];
+                    const float wi = twSin[static_cast<size_t>(k * step)];
+                    const int a = i + k;
+                    const int b = a + half;
+                    const float tr = re[b] * wr - im[b] * wi;
+                    const float ti = re[b] * wi + im[b] * wr;
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
+            }
+        }
+    }
+
+    void StepChain(const float acc[kBarCount], float dt) {
+        const float safeDt = std::clamp(std::isfinite(dt) ? dt : 0.0213f, 0.001f, 0.2f);
+        float value[kBarCount]{};
+        for (int i = 0; i < kBarCount; ++i) {
+            const float energy = std::isfinite(acc[i]) ? std::max(0.0f, acc[i]) : 0.0f;
+            const float v = std::pow(std::max(0.0f, energy * kBandGain[i]), kBandExp[i]);
+            value[i] = std::isfinite(v) ? Clamp01(v) : 0.0f;
+        }
+
+        const float alpha = 1.0f - std::exp(-safeDt / kSlowTau);
+        for (int i = 0; i < kBarCount; ++i) {
+            slow[static_cast<size_t>(i)] += (value[i] - slow[static_cast<size_t>(i)]) * alpha;
+        }
+
+        float smoothed[kBarCount]{};
+        for (int k = 0; k < 3; ++k) {
+            const int idx = (historyHead + k) % 3;
+            const auto& src = history[static_cast<size_t>(idx)];
+            for (int i = 0; i < kBarCount; ++i) {
+                smoothed[i] += kRefKernel[k] * src[static_cast<size_t>(i)];
+            }
+        }
+
+        for (int i = 0; i < kBarCount; ++i) {
+            const float rise = std::max(0.0f, value[i] - smoothed[i]);
+            const float gate = Clamp01(1.0f - slow[static_cast<size_t>(i)] / kGateLow);
+            const float amount = kPunch[i] * gate + kPunchBase;
+            const float shape = Clamp01((rise - kDeadbandLow) / (kDeadbandHigh - kDeadbandLow));
+            const float boosted = value[i] + amount * rise * shape;
+            output[static_cast<size_t>(i)] = std::isfinite(boosted) ? Clamp01(boosted) : 0.0f;
+        }
+
+        const int newHead = (historyHead + 2) % 3;
+        auto& dest = history[static_cast<size_t>(newHead)];
+        for (int i = 0; i < kBarCount; ++i) {
+            dest[static_cast<size_t>(i)] = value[i];
+        }
+        historyHead = newHead;
+    }
+
+    void DecaySilence(float dt) {
+        const float zeros[kBarCount]{};
+        StepChain(zeros, dt);
+        if (dt > 0.0f) {
+            globalPeak *= std::exp(-std::clamp(dt, 0.001f, 0.2f) / kGlobalPeakTau);
+        }
+    }
+
+    void Analyze(float sampleRate) {
+        Init();
+        const float sr = (std::isfinite(sampleRate) && sampleRate >= 8000.0f) ? sampleRate : 48000.0f;
+        const float hopDt = static_cast<float>(kFftHop) / sr;
+
+        double sumSq = 0.0;
+        float winPeak = 0.0f;
+        for (int i = 0; i < kFftSize; ++i) {
+            const float s = ring[(write + static_cast<size_t>(i)) % kFftSize];
+            sumSq += static_cast<double>(s) * static_cast<double>(s);
+            winPeak = std::max(winPeak, std::fabs(s));
+        }
+        const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(kFftSize)));
+        if (rms < kSilenceRmsFloor) {
+            DecaySilence(hopDt);
+            return;
+        }
+
+        // Gentle slow global volume follower for WASAPI post-mixer loopback:
+        // stays at 1.0 (bit-exact Apple) near full volume and boosts quiet Windows
+        // mixer levels uniformly so inter-band ratios and dynamics stay untouched.
+        globalPeak = std::max(winPeak, globalPeak * std::exp(-hopDt / kGlobalPeakTau));
+        const float preGain =
+            std::clamp(kGlobalPeakTarget / std::max(globalPeak, 0.001f), 1.0f, kMaxPreGain);
+
+        float re[kFftSize];
+        float im[kFftSize];
+        for (int i = 0; i < kFftSize; ++i) {
+            const float s = ring[(write + static_cast<size_t>(i)) % kFftSize];
+            re[i] = s * preGain * window[static_cast<size_t>(i)];
+            im[i] = 0.0f;
+        }
+        Fft(re, im);
+
+        // Matches Apple vDSP packed real FFT magnitude scaling: 2.0 / (N / 2) = 4.0 / N.
+        constexpr float kMagScale = 2.0f / static_cast<float>(kFftHalf);
+        const float kFactor = 2.0f * std::sqrt(8.0f / 3.0f);
+        const float binWidth = sr / static_cast<float>(kFftSize);
+
+        float acc[kBarCount]{};
+        int band = 0;
+        for (int k = 0; k < kFftHalf; ++k) {
+            const float f = static_cast<float>(k) * binWidth;
+            const float m = std::hypot(re[k], im[k]) * kMagScale;
+            if (!std::isfinite(m)) continue;
+            const float lo = kBandEdges[band];
+            const float hi = kBandEdges[band + 1];
+            if (f < lo || f > hi) {
+                if (band + 1 < kBarCount && f >= hi) {
+                    while (band + 1 < kBarCount && f >= kBandEdges[band + 1]) {
+                        ++band;
+                    }
+                }
+                const float span = hi - lo;
+                if (span > 0.0f) acc[band] += m / span;
+            } else {
+                acc[band] += m;
+            }
+        }
+        for (int b = 0; b < kBarCount; ++b) {
+            acc[b] = (acc[b] * kFactor) / kWindowCal[b];
+        }
+
+        StepChain(acc, hopDt);
+    }
+
+    bool PushMono(float sample, float sampleRate) {
+        const float s = std::isfinite(sample) ? sample : 0.0f;
+        ring[write] = s;
+        write = (write + 1) % kFftSize;
+        if (++sinceHop >= kFftHop) {
+            sinceHop = 0;
+            Analyze(sampleRate);
+            return true;
+        }
+        return false;
+    }
+};
+
+struct Animator {
+    std::array<BarSpring, kBarCount> bars{};
+    float pauseMix = 1.0f;
+    GradientStops currentStops{};
+    bool initialized = false;
+    bool settled = true;
+
+    bool IsTransitioning() const { return !settled; }
+
+    void SnapSettled() {
+        for (BarSpring& bar : bars) {
+            bar.height = 0.0f;
+            bar.velocity = 0.0f;
+        }
+        pauseMix = 1.0f;
+        settled = true;
+    }
+
+    void Step(float rawDt, bool playing, const float target6[kBarCount],
+              const GradientStops& targetStops) {
+        const float dt = std::clamp(std::isfinite(rawDt) ? rawDt : 0.016f,
+                                    kMinFrameDt, kMaxFrameDt);
+        const float pauseTarget = playing ? 0.0f : 1.0f;
+
+        if (!initialized) {
+            currentStops = targetStops;
+            pauseMix = pauseTarget;
+            initialized = true;
+        }
+
+        const float k = playing ? kPlayStiffness : kPauseStiffness;
+        const float c = playing ? kPlayDamping : kPauseDamping;
+
+        bool allBarsZero = true;
+        for (int i = 0; i < kBarCount; ++i) {
+            BarSpring& bar = bars[static_cast<size_t>(i)];
+            const float target = playing ? Clamp01(target6[i]) : 0.0f;
+
+            float rem = dt;
+            while (rem > 0.0f) {
+                const float h = std::min(rem, kFixedStepDt);
+                const float accel = -k * (bar.height - target) - c * bar.velocity;
+                bar.velocity += accel * h;
+                bar.height += bar.velocity * h;
+                if (bar.height <= 0.0f) {
+                    bar.height = 0.0f;
+                    if (bar.velocity < 0.0f) bar.velocity = 0.0f;
+                } else if (bar.height >= 1.0f) {
+                    bar.height = 1.0f;
+                    if (bar.velocity > 0.0f) bar.velocity = 0.0f;
+                }
+                rem -= h;
+            }
+
+            if (std::fabs(bar.height - target) < kHeightSettleEps &&
+                std::fabs(bar.velocity) < kVelocitySettleEps) {
+                bar.height = target;
+                bar.velocity = 0.0f;
+            }
+
+            if (bar.height != 0.0f || bar.velocity != 0.0f) {
+                allBarsZero = false;
+            }
+        }
+
+        const float mixAlpha = 1.0f - std::exp(-dt / kPauseMixTau);
+        pauseMix += (pauseTarget - pauseMix) * mixAlpha;
+        if (std::fabs(pauseMix - pauseTarget) < kMixSettleEps) {
+            pauseMix = pauseTarget;
+        }
+
+        const float colorAlpha = 1.0f - std::exp(-dt / kGradientCrossfadeTau);
+        bool allColorsSettled = true;
+        for (int i = 0; i < 3; ++i) {
+            ColorRgb& cur = currentStops.stops[static_cast<size_t>(i)];
+            const ColorRgb& tgt = targetStops.stops[static_cast<size_t>(i)];
+            auto stepChan = [&](float& cv, float tv) {
+                cv += (tv - cv) * colorAlpha;
+                if (std::fabs(cv - tv) < kColorSettleEps) {
+                    cv = tv;
+                } else {
+                    allColorsSettled = false;
+                }
+                cv = Clamp01(cv);
+            };
+            stepChan(cur.r, tgt.r);
+            stepChan(cur.g, tgt.g);
+            stepChan(cur.b, tgt.b);
+        }
+
+        settled = !playing && allBarsZero && pauseMix == 1.0f && allColorsSettled;
+    }
+};
+
+}  // namespace WaveformCore
+// ==WaveformCore end==
+
 struct BitmapPixels {
     std::vector<uint8_t> bgra;
     UINT width = 0;
     UINT height = 0;
     uint64_t generation = 0;
     D2D1_COLOR_F sampledAccent = D2D1::ColorF(0x4cc9f0);
+    D2D1_COLOR_F waveformGradient[3] = {
+        D2D1::ColorF(0x38bdf8),
+        D2D1::ColorF(0x60a5fa),
+        D2D1::ColorF(0xa78bfa),
+    };
+    bool hasWaveformGradient = false;
 };
 
 // Immutable, shared pixel data. Copying one is a refcount bump, so copying
@@ -16139,6 +16639,7 @@ struct SharedState {
     std::array<float, 48> waveform{};
     size_t waveformWrite = 0;
     std::array<float, kSpectrumBands> bands{};  // smoothed 0..1 magnitude per band (low -> high)
+    std::array<float, WaveformCore::kBarCount> appleBars{};  // Apple MRUWaveform 6-band output
     bool muted = false;
     std::vector<FileTrayItem> fileTrayItems;
     std::shared_ptr<const std::vector<ClipRow>> clipRows;  // the Clipboard tab, newest first
@@ -16401,6 +16902,7 @@ std::atomic<float> g_scrubDragFraction = 0.0f;   // live 0..1 drag position whil
 std::atomic<double> g_lastLiveSeekTime = 0.0;    // throttle gate for live seeks while dragging
 std::atomic<bool> g_audioCaptureNeeded = false;  // gates the WASAPI loopback thread
 std::atomic<bool> g_spectrumBandsNeeded = false; // only Pulse Orb / Plasma Thread read the frequency bands
+std::atomic<bool> g_appleBarsNeeded = false;     // Classic Bars uses the 2048-pt Apple 6-band analyzer
 std::atomic<bool> g_manuallyHidden = false;      // user-toggled hide, via menu or hotkey
 UINT g_registeredHotkeyModifiers = 0;            // modifiers currently registered with the OS
 UINT g_registeredHotkeyVk = 0;                   // vk currently registered with the OS
@@ -18394,6 +18896,8 @@ void LoadSettings() {
     g_spectrumBandsNeeded.store(next.spectrumStyle == SpectrumStyle::Orb ||
                                     next.spectrumStyle == SpectrumStyle::Plasma,
                                 std::memory_order_relaxed);
+    g_appleBarsNeeded.store(next.spectrumStyle == SpectrumStyle::Bars,
+                            std::memory_order_relaxed);
     next.expandedMediaAnim = Wh_GetIntSetting(L"Animations.ExpandedMediaTransitions") != 0;
     next.pillCoverAnim = Wh_GetIntSetting(L"Animations.PillCoverSpin") != 0;
 
@@ -20040,6 +20544,8 @@ bool DecodeImageBytesToPixels(const std::vector<uint8_t>& bytes, BitmapPixels* o
     };
 
     std::array<Bucket, 16 * 16 * 16> buckets{};
+    struct StripAccum { uint64_t count = 0; double r = 0, g = 0, b = 0; };
+    StripAccum strips[3]{};
     for (size_t i = 0; i + 3 < pixels.bgra.size(); i += 4) {
         const uint8_t alpha = pixels.bgra[i + 3];
         const uint8_t blue  = pixels.bgra[i + 0];
@@ -20068,6 +20574,14 @@ bool DecodeImageBytesToPixels(const std::vector<uint8_t>& bytes, BitmapPixels* o
         bucket.g      += green * weight;
         bucket.b      += blue  * weight;
         bucket.satSum += static_cast<uint32_t>(saturation) * weight;
+
+        // Spatial left / center / right horizontal artwork strips for Apple-style bars.
+        const UINT px = static_cast<UINT>((i / 4) % width);
+        const int col = std::min<int>(2, static_cast<int>((px * 3u) / width));
+        strips[col].count += weight;
+        strips[col].r += static_cast<double>(red) * weight;
+        strips[col].g += static_cast<double>(green) * weight;
+        strips[col].b += static_cast<double>(blue) * weight;
     }
 
     // --- Vibrancy-weighted winner selection ---
@@ -20148,6 +20662,109 @@ bool DecodeImageBytesToPixels(const std::vector<uint8_t>& bytes, BitmapPixels* o
             pixels.sampledAccent = EnsureContrastAgainstBackground(
                 D2D1::ColorF(rawR, rawG, rawB, 1.0f),
                 bgColor);
+
+            // Extract up to 3 distinct vibrant horizontal stops for Classic Bars
+            // from the same histogram without another decode pass.
+            auto poolBucketRgb = [&](size_t idx, float& outR, float& outG, float& outB) -> bool {
+                uint64_t pc = 0;
+                double pr = 0.0, pg = 0.0, pb = 0.0;
+                const int ci = static_cast<int>((idx >> 8) & 0xF);
+                const int cj = static_cast<int>((idx >> 4) & 0xF);
+                const int ck = static_cast<int>(idx & 0xF);
+                for (int dr = -1; dr <= 1; ++dr) {
+                    for (int dg = -1; dg <= 1; ++dg) {
+                        for (int db = -1; db <= 1; ++db) {
+                            const int ni = ci + dr, nj = cj + dg, nk = ck + db;
+                            if (ni < 0 || ni > 15 || nj < 0 || nj > 15 || nk < 0 || nk > 15) continue;
+                            const Bucket& nb = buckets[(static_cast<size_t>(ni) << 8) |
+                                                       (static_cast<size_t>(nj) << 4) |
+                                                       static_cast<size_t>(nk)];
+                            if (nb.count == 0) continue;
+                            pc += nb.count;
+                            pr += nb.r;
+                            pg += nb.g;
+                            pb += nb.b;
+                        }
+                    }
+                }
+                if (pc == 0) return false;
+                const float inv = 1.0f / static_cast<float>(pc);
+                outR = static_cast<float>(pr * inv) / 255.0f;
+                outG = static_cast<float>(pg * inv) / 255.0f;
+                outB = static_cast<float>(pb * inv) / 255.0f;
+                return true;
+            };
+            auto colorDist = [](const WaveformCore::ColorRgb& a, const WaveformCore::ColorRgb& b) {
+                const float dr = a.r - b.r, dg = a.g - b.g, db = a.b - b.b;
+                return std::sqrt(dr * dr + dg * dg + db * db);
+            };
+
+            const WaveformCore::GradientStops fallbackStops =
+                WaveformCore::SynthesizeAnalogousGradient({rawR, rawG, rawB});
+            WaveformCore::ColorRgb picked[3] = {
+                {rawR, rawG, rawB},
+                fallbackStops.stops[0],
+                fallbackStops.stops[2],
+            };
+            int pickedCount = 1;
+            for (int slot = 1; slot < 3; ++slot) {
+                double bestScore = -1.0;
+                WaveformCore::ColorRgb bestRgb{};
+                bool found = false;
+                for (size_t i = 0; i < buckets.size(); ++i) {
+                    const Bucket& bk = buckets[i];
+                    if (bk.count == 0) continue;
+                    const float br = static_cast<float>(bk.r) / static_cast<float>(bk.count) / 255.0f;
+                    const float bg = static_cast<float>(bk.g) / static_cast<float>(bk.count) / 255.0f;
+                    const float bb = static_cast<float>(bk.b) / static_cast<float>(bk.count) / 255.0f;
+                    const WaveformCore::ColorRgb approx{br, bg, bb};
+                    bool farEnough = true;
+                    for (int p = 0; p < pickedCount; ++p) {
+                        if (colorDist(approx, picked[p]) < 0.22f) {
+                            farEnough = false;
+                            break;
+                        }
+                    }
+                    if (!farEnough) continue;
+                    const double avgSat = static_cast<double>(bk.satSum) / static_cast<double>(bk.count);
+                    const double score = static_cast<double>(bk.count) * (1.0 + avgSat / 128.0);
+                    if (score > bestScore) {
+                        float pr = 0.0f, pg = 0.0f, pb = 0.0f;
+                        if (poolBucketRgb(i, pr, pg, pb)) {
+                            const WaveformCore::ColorRgb pooled{pr, pg, pb};
+                            bool pooledFar = true;
+                            for (int p = 0; p < pickedCount; ++p) {
+                                if (colorDist(pooled, picked[p]) < 0.22f) {
+                                    pooledFar = false;
+                                    break;
+                                }
+                            }
+                            if (pooledFar) {
+                                bestScore = score;
+                                bestRgb = pooled;
+                                found = true;
+                            }
+                        }
+                    }
+                }
+                if (!found) break;
+                picked[pickedCount++] = bestRgb;
+            }
+            for (int i = 0; i < 3; ++i) {
+                WaveformCore::ColorRgb stop = picked[i];
+                if (strips[i].count >= 8) {
+                    const float inv = 1.0f / static_cast<float>(strips[i].count);
+                    stop = {
+                        static_cast<float>(strips[i].r * inv) / 255.0f,
+                        static_cast<float>(strips[i].g * inv) / 255.0f,
+                        static_cast<float>(strips[i].b * inv) / 255.0f,
+                    };
+                }
+                pixels.waveformGradient[i] = EnsureContrastAgainstBackground(
+                    D2D1::ColorF(stop.r, stop.g, stop.b, 1.0f),
+                    bgColor);
+            }
+            pixels.hasWaveformGradient = true;
         }
         // If poolCount is somehow 0 (all neighbors empty and center also cleared),
         // the existing sampledAccent default (#4cc9f0) is kept unchanged — explicit
@@ -22654,6 +23271,44 @@ struct SpectrumAnalyzer {
 
 SpectrumAnalyzer g_spectrumAnalyzer;
 
+struct AppleWaveformAnalyzer {
+    WaveformCore::SpectrumEngine engine;
+
+    bool Feed(BYTE* data, UINT32 frames, WAVEFORMATEX* format) {
+        if (!data || !frames || !format || !format->nChannels) {
+            engine.DecaySilence(0.016f);
+            return true;
+        }
+        const LoopbackSamples samples(data, *format);
+        if (!samples.bytes) {
+            engine.DecaySilence(0.016f);
+            return true;
+        }
+        const float sr = static_cast<float>(format->nSamplesPerSec);
+        const UINT32 ch = format->nChannels;
+        bool produced = false;
+        for (UINT32 f = 0; f < frames; ++f) {
+            float mono = 0.0f;
+            for (UINT32 c = 0; c < ch; ++c) {
+                mono += samples[static_cast<size_t>(f) * ch + c];
+            }
+            if (engine.PushMono(mono / static_cast<float>(ch), sr)) {
+                produced = true;
+            }
+        }
+        return produced;
+    }
+
+    void Decay(float dt) { engine.DecaySilence(dt); }
+};
+
+AppleWaveformAnalyzer g_appleWaveformAnalyzer;
+
+void PublishAppleBars() {
+    std::lock_guard lock(g_stateMutex);
+    g_state.appleBars = g_appleWaveformAnalyzer.engine.output;
+}
+
 void PublishSpectrumBands() {
     std::lock_guard lock(g_stateMutex);
     for (int b = 0; b < kSpectrumBands; ++b) {
@@ -22662,6 +23317,10 @@ void PublishSpectrumBands() {
 }
 
 void DecayAndPublishSpectrum() {
+    if (g_appleBarsNeeded.load(std::memory_order_relaxed)) {
+        g_appleWaveformAnalyzer.Decay(0.016f);
+        PublishAppleBars();
+    }
     if (!g_spectrumBandsNeeded.load(std::memory_order_relaxed)) {
         return;
     }
@@ -22694,6 +23353,10 @@ void PushWaveformSample(float amplitude) {
 }
 
 void PushAudioChunks(BYTE* data, UINT32 frames, WAVEFORMATEX* format) {
+    if (g_appleBarsNeeded.load(std::memory_order_relaxed) &&
+        g_appleWaveformAnalyzer.Feed(data, frames, format)) {
+        PublishAppleBars();
+    }
     if (g_spectrumBandsNeeded.load(std::memory_order_relaxed) &&
         g_spectrumAnalyzer.Feed(data, frames, format)) {
         PublishSpectrumBands();
@@ -26026,11 +26689,16 @@ DWORD WINAPI LyricsThreadProc(void*) {
 }
 DWORD WINAPI AudioThreadProc(void*) {
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool appleEngineDirty = false;
 
     while (WaitForSingleObject(g_stopEvent, 0) == WAIT_TIMEOUT) {
         // Don't touch the audio engine at all unless a playing waveform is
         // actually going to be shown right now. Cheap poll, no capture open.
         if (!g_audioCaptureNeeded.load(std::memory_order_relaxed)) {
+            if (appleEngineDirty) {
+                g_appleWaveformAnalyzer.engine.Reset();
+                appleEngineDirty = false;
+            }
             WaitForSingleObject(g_stopEvent, 250);
             continue;
         }
@@ -26079,6 +26747,7 @@ DWORD WINAPI AudioThreadProc(void*) {
         // don't flag a stall before the first packet has even arrived.
         double lastPacketTime = NowSeconds();
         double nextWatchdogCheck = lastPacketTime + 1.0;
+        appleEngineDirty = true;
 
         while (WaitForSingleObject(g_stopEvent, 16) == WAIT_TIMEOUT) {
             if (endpointVersion != g_audioEndpointVersion.load() || !g_audioCaptureNeeded.load(std::memory_order_relaxed)) {
@@ -32528,6 +33197,7 @@ class Renderer {
                 const std::optional<Activity>& secondary, float width, float height,
                 float nudge, bool hover, bool pinned, double now, float hoverScale = 1.0f) {
         EnsureTextFormats(settings.sizeScale, settings.fontFamily, settings.textScale);
+        waveformDrawnLastFrame_ = false;
 
         width = std::max(width, 0.0f);
         if (UsesFixedStage(settings)) {
@@ -32945,6 +33615,13 @@ class Renderer {
     }
 
     bool IsLocalSendTransitioning() const { return localSendTransitioning_; }
+    bool IsWaveformTransitioning() const { return waveformAnim_.IsTransitioning(); }
+    bool WasWaveformDrawnLastFrame() const { return waveformDrawnLastFrame_; }
+    void SnapWaveformSettled() {
+        waveformAnim_.SnapSettled();
+        waveformLastStepAt_ = -1.0;
+        waveformDrawnLastFrame_ = false;
+    }
 
    private:
     // Keyed on the string alone. EnsureTextFormats invalidates both caches
@@ -33561,6 +34238,8 @@ class Renderer {
         layerPoolUsed_ = 0;
         raisedBrush_.Reset();
         raisedStrongBrush_.Reset();
+        waveformBrush_.Reset();
+        waveformBrushPauseMix_ = -1.0f;
         depthGrad_ = LinearGradientSlot{};
         trackGrad_ = LinearGradientSlot{};
         bloomGrad_ = RadialGradientSlot{};
@@ -37250,7 +37929,11 @@ class Renderer {
         }
 
         {
-            const float waveformTarget = (state.media.playing && settings.lyricsVisualizer) ? 1.0f : 0.0f;
+            const bool showLyricsBars =
+                settings.lyricsVisualizer &&
+                (state.media.playing ||
+                 (settings.spectrumStyle == SpectrumStyle::Bars && !state.media.title.empty()));
+            const float waveformTarget = showLyricsBars ? 1.0f : 0.0f;
             if (lyricsWaveformFadeTime_ < 0.0) {
                 lyricsWaveformAlpha_ = waveformTarget;
             } else {
@@ -38801,7 +39484,7 @@ class Renderer {
                     mutedBrush_->SetOpacity(0.75f);
                 }
 
-                if (state.media.playing) {
+                if (state.media.playing || settings.spectrumStyle == SpectrumStyle::Bars) {
                     DrawSpectrum(state, waveRect, settings, now);
                 } else {
                     const float gap = 2.5f;
@@ -39031,7 +39714,7 @@ class Renderer {
 
             D2D1_RECT_F waveRect = D2D1::RectF(rect.right - 42.0f - shiftX, cy - 10.0f,
                                                rect.right - 14.0f - shiftX, cy + 10.0f);
-            if (state.media.playing) {
+            if (state.media.playing || settings.spectrumStyle == SpectrumStyle::Bars) {
                 DrawSpectrum(state, waveRect, settings, now);
             } else {
                 const float gap = 2.5f;
@@ -41551,6 +42234,10 @@ class Renderer {
     }
 
     void DrawSpectrum(const SharedState& state, D2D1_RECT_F rect, const Settings& settings, double now) {
+        if (settings.spectrumStyle == SpectrumStyle::Bars) {
+            DrawWaveform(state, rect, settings, now);
+            return;
+        }
         constexpr double kSpecDur = 1.15;
         const bool recentlyDrawn = specLastDrawn_ >= 0.0 && (now - specLastDrawn_) < 0.25;
         float dt = recentlyDrawn ? static_cast<float>(now - specLastDrawn_) : 0.016f;
@@ -41606,7 +42293,7 @@ class Renderer {
             case SpectrumStyle::Orb:    DrawSpectrumOrb(state, rect); break;
             case SpectrumStyle::Plasma: DrawSpectrumPlasma(state, rect); break;
             case SpectrumStyle::Led:    DrawSpectrumLed(state, rect, dt); break;
-            default:                    DrawWaveform(state, rect); break;
+            default:                    DrawWaveform(state, rect, settings, now); break;
         }
     }
 
@@ -42138,54 +42825,102 @@ class Renderer {
         target_->PopAxisAlignedClip();
     }
 
-    void DrawWaveform(const SharedState& state, D2D1_RECT_F rect) {
-        const float gap = 2.5f;
-        const float minBarWidth = 2.0f;
-        const float availableW = rect.right - rect.left;
-        size_t count = std::max<size_t>(1, static_cast<size_t>((availableW + gap) / (minBarWidth + gap)));
-        count = std::min<size_t>(count, 32);
+    void DrawWaveform(const SharedState& state, D2D1_RECT_F rect, const Settings& settings, double now) {
+        const WaveformCore::BarLayout layout =
+            WaveformCore::ComputeBarLayout(rect.left, rect.top, rect.right, rect.bottom);
+        if (layout.baseWidth <= 0.1f) return;
+        waveformDrawnLastFrame_ = true;
 
-        const float barWidth = (availableW - gap * (count - 1)) / count;
-        const float centerY = (rect.top + rect.bottom) * 0.5f;
-        const float maxH = (rect.bottom - rect.top) * 0.86f;
-
-        // Use a step size of 4 samples (approx 40ms) so bars aren't identical
-        const size_t step = 4;
-
-        const float t = specT_;
-        for (size_t i = 0; i < count; ++i) {
-            const size_t offset = (count - i) * step;
-            const size_t source = (state.waveformWrite + state.waveform.size() - offset) %
-                                  state.waveform.size();
-            const float amp = Clamp(state.waveform[source], 0.03f, 1.0f);
-            float h = std::max(3.0f, amp * maxH);
-            float glow = 0.0f;
-
-            // Track change: domino ripple. Each bar collapses to a dot, then springs
-            // back up with overshoot; the ripple runs with the skip direction.
-            if (t >= 0.0f && count > 1) {
-                float f = static_cast<float>(i) / static_cast<float>(count - 1);
-                if (specDir_ < 0.0f) f = 1.0f - f;
-                const float u = (t - 0.34f * f) / 0.66f;
-                float scale = 1.0f;
-                if (u < 0.0f) {
-                    scale = 1.0f;
-                } else if (u < 0.22f) {
-                    scale = 1.0f - SkipSmooth(u / 0.22f);
-                } else {
-                    const float v = Clamp((u - 0.22f) / 0.78f, 0.0f, 1.0f);
-                    scale = 1.0f - std::exp(-5.5f * v) * std::cos(9.5f * v);
-                    glow = std::exp(-6.0f * v);
-                }
-                h = std::max(2.0f, h * Clamp(scale, 0.0f, 1.5f));
+        // Resolve target 3-stop horizontal gradient from artwork (or synthesized analogous stops).
+        WaveformCore::GradientStops targetStops;
+        if (settings.accentMode == AccentMode::Auto && state.media.art &&
+            state.media.art->hasWaveformGradient) {
+            for (int i = 0; i < 3; ++i) {
+                const D2D1_COLOR_F& c = state.media.art->waveformGradient[i];
+                targetStops.stops[static_cast<size_t>(i)] = {c.r, c.g, c.b};
             }
-
-            const float x = rect.left + i * (barWidth + gap);
-            D2D1_RECT_F bar = D2D1::RectF(x, centerY - h * 0.5f, x + barWidth, centerY + h * 0.5f);
-            accentBrush_->SetOpacity(Clamp(0.45f + 0.5f * amp + 0.35f * glow, 0.0f, 1.0f));
-            target_->FillRoundedRectangle(D2D1::RoundedRect(bar, barWidth * 0.5f, barWidth * 0.5f),
-                                         accentBrush_.Get());
+        } else {
+            const WaveformCore::GradientStops synth =
+                WaveformCore::SynthesizeAnalogousGradient(
+                    {currentAccent_.r, currentAccent_.g, currentAccent_.b});
+            for (int i = 0; i < 3; ++i) {
+                const D2D1_COLOR_F checked = EnsureContrastAgainstBackground(
+                    D2D1::ColorF(synth.stops[static_cast<size_t>(i)].r,
+                                 synth.stops[static_cast<size_t>(i)].g,
+                                 synth.stops[static_cast<size_t>(i)].b, 1.0f),
+                    settings.pillBgColor);
+                targetStops.stops[static_cast<size_t>(i)] = {checked.r, checked.g, checked.b};
+            }
         }
+
+        // Step physics at most once per frame timestamp so expand/collapse crossfades
+        // drawing both pill and expanded player never double-step the springs.
+        if (waveformLastStepAt_ < 0.0 || now > waveformLastStepAt_) {
+            const bool recent = waveformLastStepAt_ >= 0.0 && (now - waveformLastStepAt_) < 0.25;
+            const float dt = recent ? static_cast<float>(now - waveformLastStepAt_) : 0.016f;
+            waveformLastStepAt_ = now;
+            float target6[WaveformCore::kBarCount]{};
+            if (state.media.playing) {
+                for (int i = 0; i < WaveformCore::kBarCount; ++i) {
+                    target6[i] = state.appleBars[static_cast<size_t>(i)];
+                }
+            }
+            waveformAnim_.Step(dt, state.media.playing, target6, targetStops);
+        }
+
+        // Rebuild the cached D2D linear gradient brush only when stops or pauseMix shift meaningfully.
+        const bool needBrushRebuild =
+            !waveformBrush_ || waveformBrushPauseMix_ < 0.0f ||
+            WaveformCore::MaxStopDelta(waveformAnim_.currentStops, waveformBrushStops_) > 0.002f ||
+            std::fabs(waveformAnim_.pauseMix - waveformBrushPauseMix_) > 0.002f;
+        if (needBrushRebuild && target_) {
+            const WaveformCore::GradientStops vis =
+                WaveformCore::ApplyPauseDim(waveformAnim_.currentStops, waveformAnim_.pauseMix);
+            const D2D1_GRADIENT_STOP stops[3] = {
+                {0.0f, D2D1::ColorF(vis.stops[0].r, vis.stops[0].g, vis.stops[0].b, 1.0f)},
+                {0.5f, D2D1::ColorF(vis.stops[1].r, vis.stops[1].g, vis.stops[1].b, 1.0f)},
+                {1.0f, D2D1::ColorF(vis.stops[2].r, vis.stops[2].g, vis.stops[2].b, 1.0f)},
+            };
+            ComPtr<ID2D1GradientStopCollection> coll;
+            if (SUCCEEDED(target_->CreateGradientStopCollection(stops, 3, &coll)) && coll) {
+                ComPtr<ID2D1LinearGradientBrush> brush;
+                if (SUCCEEDED(target_->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(
+                            D2D1::Point2F(layout.clusterLeft, layout.centerY),
+                            D2D1::Point2F(layout.clusterRight, layout.centerY)),
+                        coll.Get(), &brush)) && brush) {
+                    waveformBrush_ = brush;
+                    waveformBrushStops_ = waveformAnim_.currentStops;
+                    waveformBrushPauseMix_ = waveformAnim_.pauseMix;
+                }
+            }
+        }
+
+        ID2D1Brush* activeBrush = waveformBrush_ ? static_cast<ID2D1Brush*>(waveformBrush_.Get())
+                                                 : static_cast<ID2D1Brush*>(accentBrush_.Get());
+        if (waveformBrush_) {
+            waveformBrush_->SetStartPoint(D2D1::Point2F(layout.clusterLeft, layout.centerY));
+            waveformBrush_->SetEndPoint(D2D1::Point2F(layout.clusterRight, layout.centerY));
+        }
+
+        // Apple MRUWaveformView geometry: centered capsules with subtle width expansion per amplitude.
+        for (int i = 0; i < layout.count; ++i) {
+            const float amp = WaveformCore::Clamp01(waveformAnim_.bars[static_cast<size_t>(i)].height);
+            const float w = layout.BarWidthForAmp(amp);
+            const float h = layout.BarHeightForAmp(amp);
+            const float r = w * 0.5f;
+            const float cx = layout.BarCenterX(i);
+            const D2D1_RECT_F bar = D2D1::RectF(cx - r, layout.centerY - h * 0.5f,
+                                                cx + r, layout.centerY + h * 0.5f);
+            const float playAlpha = 0.86f + 0.14f * amp;
+            const float opacity = Clamp(playAlpha + (0.55f - playAlpha) * waveformAnim_.pauseMix,
+                                        0.0f, 1.0f);
+            if (activeBrush) {
+                activeBrush->SetOpacity(opacity);
+                target_->FillRoundedRectangle(D2D1::RoundedRect(bar, r, r), activeBrush);
+            }
+        }
+        if (activeBrush) activeBrush->SetOpacity(1.0f);
         accentBrush_->SetOpacity(1.0f);
     }
 
@@ -43939,6 +44674,12 @@ class Renderer {
     bool         expandedAnim_ = false;   // Settings::expandedMediaAnim, latched per frame
     bool         pillCoverAnim_ = false;  // Settings::pillCoverAnim, latched per frame
     bool         specInit_ = false;     // audio spectrum state
+    WaveformCore::Animator waveformAnim_;
+    double       waveformLastStepAt_ = -1.0;
+    bool         waveformDrawnLastFrame_ = false;
+    ComPtr<ID2D1LinearGradientBrush> waveformBrush_;
+    WaveformCore::GradientStops waveformBrushStops_{};
+    float        waveformBrushPauseMix_ = -1.0f;
     double       specLastDrawn_ = -1.0;
     double       specStart_ = -1.0;     // -1 = no track-change animation running
     size_t       specKey_ = 0;
@@ -48301,8 +49042,21 @@ DWORD WINAPI RenderThreadProc(void*) {
         // frozen.
         const bool mediaShown = primary.kind == IslandKind::Media ||
                                 (secondary && secondary->kind == IslandKind::Media);
+        const bool waveformVisibleSurface =
+            mediaShown && !stripActive && !isHidden && !isFullscreen &&
+            !g_manuallyHidden.load() &&
+            frameSettings->spectrumStyle == SpectrumStyle::Bars;
+        if (!waveformVisibleSurface ||
+            (!snapshot.media.playing && renderer->IsWaveformTransitioning() &&
+             !renderer->WasWaveformDrawnLastFrame())) {
+            renderer->SnapWaveformSettled();
+        }
+        const bool waveformSettling =
+            waveformVisibleSurface && !snapshot.media.playing &&
+            renderer->IsWaveformTransitioning();
         const bool mediaAnimating =
-            mediaShown && !stripActive && (snapshot.media.playing || isHoverExpanded || pinned);
+            mediaShown && !stripActive &&
+            (snapshot.media.playing || waveformSettling || isHoverExpanded || pinned);
 
         // Transient alert pills. All expire within a few seconds, so treating them as
         // continuous cannot run away.
